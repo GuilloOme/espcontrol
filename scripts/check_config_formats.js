@@ -161,8 +161,19 @@ current.generatedContract.requiredCards.forEach((type) => {
   assert(hooks.cardContractCardKeys().includes(type), `generated contract exposes ${type || "switch"} card identity`);
 });
 assertNormalizationFixtures(hooks, normalizationFixtureGroups);
+const legacyHelperSubpage = "input_number.power;Energy;Gauge;Auto;indicator;;subpage;;subpage_kind=sensor";
+const migratedHelperSubpage = buttonShape(hooks.parseButtonConfig(legacyHelperSubpage));
+assertButtonMigration(hooks, "Sensor subpage keeps a legacy helper", legacyHelperSubpage, migratedHelperSubpage);
+const legacyNestedSensor = "~B,1|G,input_number.power,Energy,Gauge,,indicator,,,subpage_kind=sensor";
+const migratedNestedSensor = subpageShape(hooks.parseSubpageConfig(legacyNestedSensor));
+assertSubpageMigration(hooks, "nested Sensor subpage keeps a legacy helper", legacyNestedSensor, {
+  order: ["B", "1"], buttons: [migratedHelperSubpage],
+});
+const savedNestedSensor = hooks.serializeSubpageConfig(migratedNestedSensor);
+assert.strictEqual(hooks.parseSubpageConfig(savedNestedSensor, true).buttons[0].entity, "input_number.power",
+  "nested Sensor subpage keeps the legacy entity field on disk");
 assert.strictEqual(hooks.cardContractCardLabel("media"), "Media", "generated contract exposes card labels");
-assert.strictEqual(hooks.cardContractAllowInSubpage("subpage"), false, "generated contract exposes subpage placement rules");
+assert.strictEqual(hooks.cardContractAllowInSubpage("subpage"), true, "generated contract exposes subpage placement rules");
 const subpageKindOption = Array.from(hooks.cardContractOptions("subpage"))
   .find((option) => option.name === "subpage_kind");
 assert.deepStrictEqual(Array.from(subpageKindOption.values), [
@@ -766,9 +777,10 @@ const sensorOptionSpecs = hooks.cardContractOptions("sensor");
 const sensorOptionByName = Object.fromEntries(sensorOptionSpecs.map((option) => [option.name, option]));
 assert.deepStrictEqual(
   Array.from(sensorOptionSpecs, (option) => option.name),
-  ["large_numbers", "time_unit", "active_color", "state_labels", "state_input", "state_output", "state_input_2", "state_output_2"],
+  ["large_numbers", "time_unit", "active_color", "threshold_colors", "color_rules", "state_labels", "state_input", "state_output", "state_input_2", "state_output_2"],
   "sensor option specs preserve current option order"
 );
+assert.strictEqual(sensorOptionByName.threshold_colors.label, "Threshold colours");
 assert.deepStrictEqual(
   Array.from(sensorOptionByName.large_numbers.supportedWhen.precisionNot),
   ["icon", "text", "time"],

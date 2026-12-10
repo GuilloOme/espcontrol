@@ -197,7 +197,6 @@ esp32_hosted:
   d1_pin: GPIO15
   d2_pin: GPIO16
   d3_pin: GPIO17
-  active_high: true
   # Camera snapshots benefit from the ESP-Hosted default high-speed link.
   sdio_frequency: 40MHz
 
@@ -248,6 +247,7 @@ safe_mode:
 # Shared infrastructure (API, logging, web server, restart button)
 # ---------------------------------------------------------------------------
 packages:
+  psram_malloc: !include ../../../common/device/psram_malloc.yaml
   core_infra: !include ../../../common/device/core_infra.yaml
 
 # The 10.1" panel's USB-C serial output is exposed through a UART0 bridge.
