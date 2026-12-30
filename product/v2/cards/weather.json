@@ -7,7 +7,7 @@
     "input_number"
   ],
   "options": [
-    {"name": "supporting_information", "label": "Supporting Information", "kind": "choice", "values": ["off", "temperature", "apparent_temperature", "humidity"], "defaultValue": "off", "omitDefault": true},
+    {"name": "supporting_information", "label": "Supporting Information", "kind": "choice", "values": ["off", "temperature", "apparent_temperature", "humidity", "temperature_humidity"], "defaultValue": "off", "omitDefault": true},
     {
       "name": "weather_mode",
       "label": "Type",
@@ -51,6 +51,18 @@
           "wind"
         ]
       }
+    },
+    {
+      "name": "wind_arrow",
+      "label": "Arrow Points",
+      "kind": "choice",
+      "values": ["from", "towards"],
+      "defaultValue": "from",
+      "omitDefault": true,
+      "applicability": [
+        { "source": "field", "name": "precision", "operator": "equals", "value": "wind" }
+      ],
+      "supportedWhen": { "precision": ["wind"] }
     },
     {
       "name": "rainfall_source",
@@ -188,6 +200,7 @@
     "canonicalOptionOrder": [
       "supporting_information",
       "wind_source",
+      "wind_arrow",
       "rainfall_source",
       "pressure_source",
       "humidity_source",

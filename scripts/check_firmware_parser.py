@@ -783,6 +783,9 @@ int main() {
   assert(subpage_lawn_mower.options == "subpage_kind=lawn_mower");
   auto subpage_weather = parse_cfg("weather.home;Weather;Weather Partly Cloudy;Auto;indicator;;subpage;;subpage_kind=weather");
   assert(subpage_weather.options == "subpage_kind=weather");
+  auto subpage_wind = parse_cfg("sensor.bearing;Wind;Home;Auto;sensor.speed;;subpage;wind;subpage_kind=weather,wind_source=sensors,wind_arrow=towards");
+  assert(subpage_wind.sensor == "sensor.speed" && weather_wind_uses_sensors(subpage_wind));
+  assert(subpage_wind.options == "subpage_kind=weather,wind_source=sensors,wind_arrow=towards");
   auto subpage_bad_kind = parse_cfg("media_player.bad;Bad;Speaker;Auto;indicator;;subpage;;subpage_kind=audio");
   assert(subpage_bad_kind.options == "");
 
@@ -940,6 +943,7 @@ def compiler() -> str | None:
 def check_clock_bar_visual_gaps() -> None:
     expected = {
         "esp32-p4-86": '"12"',
+        "esp32-p4-86-v3": '"12"',
         "guition-esp32-p4-jc1060p470": '"10"',
         "guition-esp32-p4-jc4880p443": '"12"',
         "guition-esp32-p4-jc8012p4a1": '"10"',
@@ -1111,7 +1115,11 @@ def main() -> int:
         shutil.copy2(SAVED_CONFIG_SUBPAGE_HEADER, tmp_path / "button_grid_saved_config_subpage_generated.h")
         shutil.copy2(SAVED_CONFIG_SWITCH_HEADER, tmp_path / "button_grid_saved_config_switch_generated.h")
         shutil.copy2(CLOCK_BAR_HEADER, tmp_path / "clock_bar.h")
+        shutil.copy2(CLOCK_BAR_HEADER.with_name("p4_dashboard_wake.h"), tmp_path / "p4_dashboard_wake.h")
         shutil.copy2(BACKLIGHT_HEADER, tmp_path / "backlight.h")
+        # The display-only cover uses private LVGL headers. The parser
+        # harness only needs the pure helpers from backlight.h.
+        (tmp_path / "clock_screen_cover.h").write_text("#pragma once\n", encoding="utf-8")
         shutil.copy2(BACKLIGHT_HEADER.with_name("photo_metadata.h"), tmp_path / "photo_metadata.h")
         shutil.copy2(BACKLIGHT_FADE_HEADER, tmp_path / "backlight_fade.h")
         shutil.copy2(DISPLAY_MODE_CONTROLLER_HEADER, tmp_path / "display_mode_controller.h")

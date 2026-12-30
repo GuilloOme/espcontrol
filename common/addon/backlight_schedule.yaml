@@ -646,9 +646,9 @@ number:
     name: "${entity_screen_schedule_wake_brightness}"
     internal: true
     id: schedule_wake_brightness
-    min_value: 10
+    min_value: 1
     max_value: 100
-    step: 5
+    step: 1
     initial_value: 10
     optimistic: true
     restore_value: true
@@ -1056,7 +1056,7 @@ script:
           } else if (id(manual_wake_ms) != 0) {
             pct = id(schedule_wake_brightness).state;
             if (std::isnan(pct) || pct <= 0) pct = 10;
-            if (pct < 10) pct = 10;
+            if (pct < 1) pct = 1;
             if (pct > 100) pct = 100;
           } else if (screen_schedule_night_active(
                        id(screen_schedule_trigger).state,
@@ -1117,8 +1117,21 @@ script:
           id(backlight_expected_internal_level_valid) = true;
           auto call = id(display_backlight).turn_on();
           call.set_brightness(target);
-          call.set_transition_length(400);
+          #ifdef ESPCONTROL_UI_PROFILE_GUITION_ESP32_S3_4848S040
+          const auto &display = id(espcontrol_app).display();
+          const bool write_output_immediately = display.current_mode_is(espcontrol::DisplayMode::DISPLAY_OFF) &&
+                                                display.target_mode_is(espcontrol::DisplayMode::ACTIVE);
+          #elif defined(USE_ESP32_VARIANT_ESP32P4)
+          const bool write_output_immediately = espcontrol::p4_dashboard_wake().revealing;
+          #else
+          const bool write_output_immediately = false;
+          #endif
+          call.set_transition_length(write_output_immediately ? 0 : 400);
           call.perform();
+          if (write_output_immediately) {
+            // A full LVGL redraw can otherwise delay the next light loop.
+            id(display_backlight).get_output()->write_state(id(display_backlight));
+          }
           id(backlight_force_next_write) = false;
 
   # ---------------------------------------------------------------------------

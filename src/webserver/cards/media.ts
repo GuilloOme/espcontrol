@@ -432,8 +432,9 @@ export function registerMediaCardTypes(
                     "Speaker Discovery Entity (optional)",
                     helpers.idPrefix + "speaker-group-entity",
                     mediaSpeakerGroupEntity(b),
-                    "Default: sensor.speaker_group", ["sensor"], null, false);
-                var groupEntityHintText: any = "Leave this blank to use sensor.speaker_group. Only enter another helper if you have more than one speaker helper or have changed the default entity name.";
+                    "Default: sensor.speaker_group", ["sensor"], null, false, undefined,
+                    { catalogQuery: "sensor.speaker_group" });
+                var groupEntityHintText: any = "Leave this blank to use sensor.speaker_group. Choose another speaker group or type its Home Assistant entity ID.";
                 var groupEntityHint: any = document.createElement("button");
                 groupEntityHint.type = "button";
                 groupEntityHint.className = "mdi mdi-information-outline sp-field-info-button";
@@ -489,7 +490,7 @@ export function registerMediaCardTypes(
                 target.appendChild(groupEntityField.field);
                 groupEntityField.input.pattern = "(?:media_player|sensor)\\.[A-Za-z0-9_]+";
                 groupEntityField.input.addEventListener("change", function (this: any) {
-                    setMediaSpeakerGroupEntity(b, groupEntityField.input.value);
+                    setMediaSpeakerGroupEntity(b, helpers.entityValue(groupEntityField.input));
                     groupEntityField.input.value = mediaSpeakerGroupEntity(b);
                     helpers.saveField("options", b.options);
                 });
@@ -590,7 +591,7 @@ export function registerMediaCardTypes(
                 });
                 var secondaryEntityInput: any = secondaryEntityField.input;
                 function saveSecondaryEntity(this: any) {
-                    setMediaCoverArtSecondaryEntity(b, secondaryEntityInput.value);
+                    setMediaCoverArtSecondaryEntity(b, helpers.entityValue(secondaryEntityInput));
                     helpers.saveField("options", b.options);
                 }
                 secondaryEntityInput.addEventListener("input", saveSecondaryEntity);
@@ -684,7 +685,7 @@ export function registerMediaCardTypes(
                 var renderedPowerAvailable: boolean = !!mediaPowerEntity(b);
                 var renderedPowerEnabled: boolean = mediaControlTabs(b).indexOf("power") >= 0;
                 function syncPowerEntity(this: any) {
-                    setMediaPowerEntity(b, powerEntityField.input.value);
+                    setMediaPowerEntity(b, helpers.entityValue(powerEntityField.input));
                     b._mediaOptionalPowerOpen = true;
                     b._modalSettingsOpen = true;
                     helpers.saveField("options", b.options);

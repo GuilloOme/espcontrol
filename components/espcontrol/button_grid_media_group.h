@@ -17,62 +17,6 @@ struct MediaGroupDiscoveryItem {
 
 
 
-inline bool media_group_valid_entity_id(const std::string &entity_id) {
-  constexpr const char *prefix = "media_player.";
-  if (entity_id.rfind(prefix, 0) != 0 || entity_id.size() <= std::strlen(prefix)) return false;
-  for (size_t i = std::strlen(prefix); i < entity_id.size(); i++) {
-    unsigned char ch = static_cast<unsigned char>(entity_id[i]);
-    if (!std::isalnum(ch) && ch != '_') return false;
-  }
-  return true;
-}
-
-inline void media_group_append_unique(std::vector<std::string> &out,
-                                      const std::string &value) {
-  std::string entity_id = media_group_trim(value);
-  if (!media_group_valid_entity_id(entity_id)) return;
-  if (std::find(out.begin(), out.end(), entity_id) == out.end()) out.push_back(entity_id);
-}
-
-inline std::vector<std::string> media_group_parse_entity_list(const char *raw,
-                                                              size_t raw_size) {
-  std::vector<std::string> out;
-  if (!raw || raw_size == 0) return out;
-  std::string token;
-  char quote = 0;
-  bool escaped = false;
-  for (size_t i = 0; i < raw_size; i++) {
-    char ch = raw[i];
-    if (escaped) {
-      token.push_back(ch);
-      escaped = false;
-      continue;
-    }
-    if (ch == '\\' && quote != 0) {
-      escaped = true;
-      continue;
-    }
-    if ((ch == '\'' || ch == '"')) {
-      if (quote == 0) quote = ch;
-      else if (quote == ch) quote = 0;
-      else token.push_back(ch);
-      continue;
-    }
-    if (quote == 0 && (ch == ',' || ch == '[' || ch == ']')) {
-      media_group_append_unique(out, token);
-      token.clear();
-      continue;
-    }
-    token.push_back(ch);
-  }
-  media_group_append_unique(out, token);
-  return out;
-}
-
-inline std::vector<std::string> media_group_parse_entity_list(const std::string &raw) {
-  return media_group_parse_entity_list(raw.data(), raw.size());
-}
-
 inline std::vector<std::string> media_group_parse_discovery_data(const std::string &raw) {
   std::vector<std::string> out;
   std::string ids = raw.substr(0, raw.find('|'));
@@ -345,6 +289,41 @@ inline std::vector<std::string> media_group_merge_candidates(
   return out;
 }
 
+inline bool media_group_state_available(const std::string &raw) {
+  return media_group_trim(raw) != "unavailable";
+}
+
+inline std::vector<MediaGroupDiscoveryItem> media_group_merge_member_readings(
+    std::vector<MediaGroupDiscoveryItem> items,
+    const std::vector<MediaGroupMemberReading> &readings) {
+  for (const MediaGroupMemberReading &reading : readings) {
+    if (reading.entity_id.empty()) continue;
+    if (!reading.volume_reported && !reading.state_known &&
+        reading.friendly_name.empty()) continue;
+    MediaGroupDiscoveryItem *item = nullptr;
+    for (MediaGroupDiscoveryItem &candidate : items) {
+      if (candidate.entity_id == reading.entity_id) {
+        item = &candidate;
+        break;
+      }
+    }
+    if (!item) {
+      MediaGroupDiscoveryItem added;
+      added.entity_id = reading.entity_id;
+      added.available = true;
+      items.push_back(std::move(added));
+      item = &items.back();
+    }
+    if (!reading.friendly_name.empty()) item->friendly_name = reading.friendly_name;
+    if (reading.volume_reported) {
+      item->volume_known = reading.volume_known;
+      if (reading.volume_known) item->volume_pct = reading.volume_pct;
+    }
+    if (reading.state_known) item->available = reading.available;
+  }
+  return items;
+}
+
 struct MediaGroupVolumeState {
   std::string entity_id;
   int volume_pct = 0;
@@ -405,8 +384,12 @@ inline std::string media_group_members_json(const std::vector<std::string> &memb
 }
 
 inline uint32_t next_media_group_call_id() {
+#ifdef ESPCONTROL_SDK_HA_ACTION_IDS
+  return ha_next_sdk_action_response_call_id();
+#else
   static uint32_t call_id = 500000;
   return call_id++;
+#endif
 }
 
 inline bool send_media_group_join_action(

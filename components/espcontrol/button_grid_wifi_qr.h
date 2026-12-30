@@ -281,7 +281,7 @@ inline lv_obj_t *wifi_qr_create_tab_button(lv_obj_t *parent, const char *icon,
       reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
     wifi_qr_apply_tab_visibility();
     wifi_qr_layout_modal();
-  }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(tab)));
+  }, LV_EVENT_PRESSED, reinterpret_cast<void *>(static_cast<uintptr_t>(tab)));
   return btn;
 }
 
@@ -352,6 +352,8 @@ inline void wifi_qr_open_modal(const ParsedCfg &config, lv_obj_t *owner) {
   if (std::find(ui.tabs.begin(), ui.tabs.end(), WifiQrTab::DETAILS) != ui.tabs.end())
     ui.details_view = wifi_qr_create_view(ui.panel);
   if (ui.details_view) {
+    if (cfg_option_value(config.options, "security") == "open")
+      password = wifi_qr_portal_password(cfg_option_value(config.options, "portal_pass64"));
     lv_obj_set_flex_flow(ui.details_view, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_flex_main_place(ui.details_view, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_style_flex_cross_place(ui.details_view, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);

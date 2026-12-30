@@ -306,7 +306,7 @@ def firmware_ha_boundary_errors(firmware_dir: Path, root: Path) -> list[str]:
     errors.extend(firmware_ha_refresh_errors(text, rel))
     if (
         "ha_log_subscription_diagnostics" not in text
-        or "get_state_subs().size()" not in text
+        or "upstream_subscription_count()" not in text
         or "pending_read_count()" not in text
         or "subscription_channel_count()" not in text
         or "retained_channel_count()" not in text
@@ -2861,7 +2861,10 @@ def firmware_clock_bar_pending_wake_errors(display_path: Path, root: Path) -> li
     body = yaml_script_body(text, "clock_bar_apply")
     if body is None:
         return [f"{rel}: missing clock_bar_apply script"]
-    if "id(espcontrol_app).display().target_mode()" not in body:
+    reads_pending_target = "id(espcontrol_app).display().target_mode()" in body or (
+        "const auto &display = id(espcontrol_app).display();" in body and "display.target_mode()" in body
+    )
+    if not reads_pending_target:
         return [f"{rel}: resolve clock bar visibility from the pending display target"]
     return []
 
@@ -3795,8 +3798,8 @@ def firmware_c6_update_status_errors(path: Path, root: Path) -> list[str]:
         automatic_body = automatic_script.group("body")
         required_steps = (
             r"update\.check:\s*\n\s*id:\s*esp32_c6_update",
-            r"wait_until:\s*\n\s*condition:\s*\n\s*update\.is_available:\s*esp32_c6_update"
-            r"\s*\n\s*timeout:\s*30s",
+            r"wait_until:\s*\n\s*condition:\s*\n\s*lambda: 'return !id\(esp32_c6_update\)\.checking\(\);'",
+            r"lambda: 'return id\(esp32_c6_update\)\.last_check_succeeded\(\);'",
             r"switch\.is_on:\s*c6_auto_update_switch",
             r"update\.is_available:\s*esp32_c6_update",
             r"update\.perform:\s*\n\s*id:\s*esp32_c6_update",
@@ -3805,10 +3808,8 @@ def firmware_c6_update_status_errors(path: Path, root: Path) -> list[str]:
             errors.append(
                 f"{rel}: check C6 firmware before conditionally installing an available update"
             )
-    if "on_update_available:" in text:
-        errors.append(f"{rel}: do not rely on ESPHome's unfired C6 update-available trigger")
-    if "update_interval: never" not in text:
-        errors.append(f"{rel}: let EspControl own C6 update scheduling")
+    if "platform: c6_update" not in text or "update_interval:" in text.split("switch:", 1)[0]:
+        errors.append(f"{rel}: check the C6 firmware in the background on EspControl's schedule")
     if not re.search(
         r"(?ms)on_turn_on:.*?script\.execute:\s*c6_check_and_install_update", text
     ):
@@ -5699,7 +5700,7 @@ def run_self_test() -> int:
     expect_media_card_availability_errors(
         "media progress remains guarded",
         "inline void media_control_refresh_progress(MediaControlCtx *ctx) {\n"
-        "  media_control_apply_availability(ui.progress_slider, ui.progress_slider, has_duration);\n"
+        "  media_control_apply_availability(ui.progress_slider.track, ui.progress_slider.track, has_duration);\n"
         "}\n",
         (),
     )

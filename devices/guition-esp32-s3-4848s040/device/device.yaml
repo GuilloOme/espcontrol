@@ -295,8 +295,9 @@ light:
               - if:
                   condition:
                     lambda: |-
-                      return id(espcontrol_app).display().current_mode_is(
-                          espcontrol::DisplayMode::DISPLAY_OFF);
+                      const auto &controller = id(espcontrol_app).display();
+                      return controller.current_mode_is(espcontrol::DisplayMode::DISPLAY_OFF) &&
+                             !controller.target_mode_is(espcontrol::DisplayMode::ACTIVE);
                   then:
                     - script.execute: screensaver_wake
     on_turn_off:
@@ -459,12 +460,10 @@ lvgl:
   on_draw_start:
     - lambda: id(my_display).begin_frame();
   on_draw_end:
-    - lambda: id(my_display).end_frame();
+    # Keep sampling the GT911 while the panel scans out a drag frame.
+    - lambda: id(my_display).end_frame(espcontrol::display_touch_input().moving());
   displays: my_display
   rotation: 180
-  touchscreens:
-    - touchscreen_id: my_touchscreen
-      long_press_time: 3s
 
 script:
   - id: relay_1_push

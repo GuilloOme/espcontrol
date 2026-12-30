@@ -6,7 +6,15 @@
 # =============================================================================
 
 globals:
+  - id: s3_retained_dashboard_rotation
+    type: int
+    initial_value: '-1'
+
   - id: card_curve_medium_default_migrated
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: subpage_chevron_default_off_migrated
     type: bool
     restore_value: yes
     initial_value: 'false'
@@ -32,10 +40,11 @@ globals:
 
 esphome:
   on_boot:
-    # Apply the new default before the grid's -100 boot phase uses the radius.
+    # Apply the new appearance defaults before the grid starts at priority -100.
     - priority: -90
       then:
         - lambda: |-
+            bool preferences_changed = false;
             if (!id(card_curve_medium_default_migrated)) {
               auto call = id(card_curve_select).make_call();
               call.set_option("Medium");
@@ -43,8 +52,17 @@ esphome:
               id(card_curve_medium_default_migrated) = true;
               // Store the marker now, rather than waiting for the global's poll.
               card_curve_medium_default_migrated->update();
-              global_preferences->sync();
+              preferences_changed = true;
             }
+            // The old preview-only switch saved On by default. Enable display
+            // chevrons only after the user opts in on this firmware.
+            if (!id(subpage_chevron_default_off_migrated)) {
+              id(subpage_chevrons_enabled).turn_off();
+              id(subpage_chevron_default_off_migrated) = true;
+              subpage_chevron_default_off_migrated->update();
+              preferences_changed = true;
+            }
+            if (preferences_changed) global_preferences->sync();
     - priority: -100
       then:
         - lambda: |-
@@ -148,11 +166,20 @@ script:
           register_theme_hud(id(temperatures), id(display_time),
                              id(network_status_icon_label),
                              id(night_mode_status_icon_label));
+          const auto &display = id(espcontrol_app).display();
+          auto presentation_mode = display.target_mode();
+          #ifdef ESPCONTROL_UI_PROFILE_GUITION_ESP32_S3_4848S040
+          // The retained dashboard needs its clock bar even with the backlight off.
+          if (presentation_mode == espcontrol::DisplayMode::DISPLAY_OFF &&
+              id(s3_retained_dashboard_rotation) == static_cast<int>(id(main_lvgl).get_rotation())) {
+            presentation_mode = espcontrol::DisplayMode::ACTIVE;
+          }
+          #endif
           ClockBarVisibility visibility = clock_bar_resolve_visibility(
               id(clock_bar_enabled).state,
               id(main_page)->obj,
-              id(espcontrol_app).display().target_mode(),
-              id(espcontrol_app).display().target_schedule_inactive());
+              presentation_mode,
+              display.target_schedule_inactive());
           bool reserve_clock_bar_space = visibility.reserve_space;
           bool visible = visibility.visible;
           bool show_time = visible && id(clock_bar_time_enabled).state;
@@ -443,7 +470,7 @@ switch:
     internal: true
     id: subpage_chevrons_enabled
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
+    restore_mode: RESTORE_DEFAULT_OFF
     entity_category: config
     icon: "mdi:chevron-right"
     web_server:

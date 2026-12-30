@@ -546,6 +546,13 @@ assert.strictEqual(model.normalizeForecastOrder("low / high"), "Low/High", "fore
 assert.strictEqual(model.normalizeForecastOrder(""), "High/Low", "forecast order default");
 assert.strictEqual(model.normalizeForecastOrder("bogus"), "High/Low", "forecast order invalid falls back");
 assert.strictEqual(model.normalizeScheduleWakeTimeout(1), 10, "wake timeout minimum");
+assert.strictEqual(model.normalizeScheduleWakeBrightness(0), 10, "invalid wake brightness keeps the default");
+assert.strictEqual(model.normalizeScheduleWakeBrightness(101), 100, "wake brightness maximum");
+assert.strictEqual(
+  model.normalizeBackupScreenSettings({ schedule_wake_brightness: 1 }, {}).scheduleWakeBrightness,
+  1,
+  "backups preserve 1% Night Schedule wake brightness"
+);
 assert.strictEqual(model.normalizeCoverArtDelay(0), 3, "legacy immediate cover art delay migrates to three seconds");
 assert.strictEqual(model.normalizeCoverArtDelay(60), 60, "valid cover art delay remains unchanged");
 assert.strictEqual(model.normalizeCoverArtDelay(900), 300, "cover art delay clamps to the supported maximum");
@@ -820,7 +827,7 @@ assert.strictEqual(
   18,
   "legacy panel backup uses its single dimmed brightness for nighttime"
 );
-assert.strictEqual(panelSettings.subpageChevron, true, "panel subpage chevron defaults on");
+assert.strictEqual(panelSettings.subpageChevron, false, "panel subpage chevron defaults off");
 assert.strictEqual(panelSettings.screenRotation, "90", "panel rotation validates against options");
 
 const invalidPanelOptionSettings = model.normalizeBackupPanelSettings({

@@ -82,8 +82,12 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
   out.entity=store.field(*card,CardField::ENTITY);out.sensor=store.field(*card,CardField::SENSOR);
   out.label=store.field(*card,CardField::LABEL);out.unit=trim(store.field(*card,CardField::UNIT));
   out.icon=store.field(*card,CardField::ICON);out.icon_on=store.field(*card,CardField::ICON_ON);
-  const auto type=store.field(*card,CardField::TYPE),precision=store.field(*card,CardField::PRECISION);
-  const std::string options(store.field(*card,CardField::OPTIONS));
+  const auto stored_type = store.field(*card, CardField::TYPE);
+  const auto precision = store.field(*card, CardField::PRECISION);
+  const std::string options(store.field(*card, CardField::OPTIONS));
+  const auto preview_type = subpage_card_preview_type(stored_type, out.entity, out.sensor, options);
+  const auto type = preview_type.empty() ? stored_type : preview_type;
+  if (!preview_type.empty()) out.folder_mode = BasicFolderMode::PREVIEW;
   auto supporting = additional_card_supporting_information(type, out.sensor, precision, options);
   if (supporting == "off") {
     supporting = "hide";
@@ -112,6 +116,7 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
       : supporting == "finishes_at" ? BasicSupportingInformation::FINISHES_AT
       : supporting == "track_title" ? BasicSupportingInformation::TRACK_TITLE
       : supporting == "apparent_temperature" ? BasicSupportingInformation::APPARENT_TEMPERATURE
+      : supporting == "temperature_humidity" ? BasicSupportingInformation::TEMPERATURE_HUMIDITY
       : supporting == "humidity" ? BasicSupportingInformation::HUMIDITY
       : supporting == "image_age" ? BasicSupportingInformation::IMAGE_AGE
       : supporting == "hide" ? BasicSupportingInformation::HIDE
@@ -180,7 +185,8 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
     out.push_feedback = true;
     if (out.label.empty() || out.label == "Connect") {
       out.label = {};
-      out.default_label = "Connect";
+      out.default_label = "label_connect";
+      out.default_label_is_key = true;
     }
     if (out.icon.empty() || out.icon == "Auto") out.icon = "Wifi";
     out.icon_on = out.icon;
@@ -225,16 +231,18 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
     out.active_color = true;
     out.icon = out.icon_on = "";
     out.default_label = "Timer";
-  } else if (type == "internal") {
+  } else if (type == "internal" || type == "gpio_relay") {
     out.kind = BasicCardKind::LOCAL_RELAY;
     out.unit = {};
     out.sensor = {};
     out.push_feedback = card_runtime_internal_push_mode(std::string(store.field(*card, CardField::SENSOR)));
     out.active_color = !out.push_feedback;
     out.default_label = "Relay";
-    if (out.icon.empty() || out.icon == "Auto") out.icon = out.push_feedback ? "Gesture Tap" : "Power Plug";
+    if (out.icon.empty() || out.icon == "Auto")
+      out.icon = out.push_feedback ? "Gesture Tap" : (type == "gpio_relay" ? "Lightbulb Outline" : "Power Plug");
     if (out.icon_on.empty() || out.icon_on == "Auto" || out.push_feedback) out.icon_on = out.icon;
-    if (out.label.empty() && !out.entity.empty()) {
+    // GPIO settings can rename a control while the prepared cards stay active.
+    if (type == "internal" && out.label.empty() && !out.entity.empty()) {
       const auto registered = relay ? relay->registered_label(out.entity) : std::string_view{};
       if (!registered.empty()) {
         if (!strings || !strings->copy(registered, out.label)) return false;
@@ -429,7 +437,8 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
       out.kind = BasicCardKind::WEATHER;
       out.weather = {BasicWeatherMode::CURRENT, false};
       if (precision == "wind") {
-        out.weather = {BasicWeatherMode::WIND, cfg_option_value(options, "wind_source") != "sensors"};
+        out.weather = {BasicWeatherMode::WIND, cfg_option_value(options, "wind_source") != "sensors",
+                       cfg_option_value(options, "wind_arrow") == "towards"};
         out.icon = out.icon_on = "Weather Windy";
       } else if (precision == "rainfall") {
         out.weather.mode = BasicWeatherMode::RAINFALL;
@@ -602,7 +611,8 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
     if (out.icon_on.empty() || out.icon_on == "Auto") out.icon_on = out.icon;
   } else if (type == "climate" || type == "climate_control") {
     out.kind=BasicCardKind::CLIMATE;out.active_color=true;
-    const auto label=normalize_climate_label_display(cfg_option_value(options,"label_display"));
+    const auto label_option = cfg_option_value(options, "label_display");
+    const auto label = !preview_type.empty() && label_option.empty() ? "off" : normalize_climate_label_display(label_option);
     if (label == "fan_mode") out.supporting_information = BasicSupportingInformation::FAN_MODE;
     if (label == "preset") out.supporting_information = BasicSupportingInformation::PRESET;
     out.climate.label = label == "off" || label == "fan_mode" || label == "preset" ? ClimateCardLabel::OFF
@@ -610,7 +620,8 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
                         : label == "actual" ? ClimateCardLabel::ACTUAL
                         : label == "target" ? ClimateCardLabel::TARGET
                                             : ClimateCardLabel::LABEL;
-    const auto number=normalize_climate_number_display(cfg_option_value(options,"number_display"));
+    const auto number_option = cfg_option_value(options, "number_display");
+    const auto number = !preview_type.empty() && number_option.empty() ? "icon" : normalize_climate_number_display(number_option);
     out.climate.number=number=="actual"?ClimateCardNumber::ACTUAL:number=="icon"?ClimateCardNumber::ICON:ClimateCardNumber::TARGET;
     const auto step = normalize_climate_temperature_step(cfg_option_value(options, TEMPERATURE_STEP_OPTION));
     out.climate.step_tenths = step == "0.1" ? 1 : step == "0.5" ? 5 : 10;
@@ -620,16 +631,13 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
       if(out.entity.empty())out.folder_mode=BasicFolderMode::CHILDREN;
       else {
         const auto kind=normalize_subpage_kind(cfg_option_value(options,"subpage_kind"));
-        if (kind == "weather") {
-          out.kind = BasicCardKind::WEATHER;
-          out.weather = {BasicWeatherMode::CURRENT, false};
-          out.folder_mode = BasicFolderMode::PREVIEW;
-        } else if (kind == "image" && page_image_entity_kind(out.entity) != PageImageEntityKind::UNSUPPORTED) {
-          out.kind = BasicCardKind::IMAGE;
-          out.image = {};
-          out.image.label = true;
-          out.folder_mode = BasicFolderMode::PREVIEW;
-        } else if (kind == "cover" && precision == "position") {
+        if (kind == "presence") {
+          out.presence = true;
+          out.show_status = out.supporting_information == BasicSupportingInformation::STATUS;
+        }
+        if (out.supporting_information == BasicSupportingInformation::BATTERY &&
+            !copy(robot_battery_entity(options), out.time_unit)) return false;
+        if (kind == "cover" && precision == "position") {
           out.folder_mode = BasicFolderMode::POSITION;
           out.unit = "%";
         } else if (kind == "alarm" || kind == "cover") {
@@ -685,6 +693,7 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
   }
   if (out.opens_subpage()) out.ha_input = false;
   out.confirmation = page_confirmation_policy(store, {store.generation(), id}).flags();
+  if (out.kind == BasicCardKind::TEXT) out.escaped_newlines = cfg_option_enabled(options, "escaped_newlines");
   if(out.kind==BasicCardKind::TEXT&&cfg_option_enabled(options,SENSOR_STATE_LABELS_OPTION)) {
     auto input=cfg_option_value(options,SENSOR_STATE_INPUT_OPTION),output=cfg_option_value(options,SENSOR_STATE_OUTPUT_OPTION);
     const auto high=cfg_option_value(options,SENSOR_STATE_HIGH_LABEL_OPTION),low=cfg_option_value(options,SENSOR_STATE_LOW_LABEL_OPTION);
@@ -742,7 +751,7 @@ std::string_view basic_folder_child_indicator(const PageStore &store,CardId id) 
       return {};
     return store.field(*card, CardField::ENTITY);
   }
-  if (type == "internal")
+  if (type == "internal" || type == "gpio_relay")
     return PageLocalRelayRuntime::toggle(store, *card) ? store.field(*card, CardField::ENTITY)
                                                        : std::string_view{};
   return type.empty() || type == "light_switch" || type == "light_temperature" || type == "light_control" ||
@@ -910,10 +919,8 @@ static BasicCardState read_basic_card_base(
 
   if (card.kind == BasicCardKind::WIFI_QR) {
     result.label = card.label;
-    if (result.label.empty()) {
-      const auto* caption = translate ? translate("Connect") : nullptr;
-      result.label = caption ? caption : "Connect";
-    }
+    if (result.label.empty() && card.default_label)
+      result.label = basic_card_default_label(card, translate);
     return result;
   }
   if (card.kind == BasicCardKind::IMAGE) {
@@ -1158,6 +1165,8 @@ static BasicCardState read_basic_card_base(
   }
   if (card.kind == BasicCardKind::LOCAL_RELAY) {
     result.label = card.label;
+    if (result.label.empty() && relay && !card.entity.empty())
+      result.label = relay->registered_label(card.entity);
     if (result.label.empty()) {
       const auto* text = translate ? translate("Relay") : nullptr;
       result.label = text ? text : "Relay";
@@ -1482,23 +1491,30 @@ static BasicCardState read_basic_card_base(
       if (condition.label) label(condition.label);
       using Detail = BasicSupportingInformation;
       const auto detail = card.supporting_information;
+      const bool both = detail == Detail::TEMPERATURE_HUMIDITY;
       const bool humidity = detail == Detail::HUMIDITY;
-      if (!humidity && detail != Detail::TEMPERATURE && detail != Detail::APPARENT_TEMPERATURE)
+      if (!both && !humidity && detail != Detail::TEMPERATURE && detail != Detail::APPARENT_TEMPERATURE)
         return result;
-      const char* attribute = humidity ? "humidity" : detail == Detail::APPARENT_TEMPERATURE
-                                                        ? "apparent_temperature" : "temperature";
-      double reading = available(primary) ? weather_reading::value(report(card.entity, attribute)) : NAN;
-      if (humidity && reading > 100) reading = NAN;
-      char buffer[40];
-      const auto amount = weather_reading::format_amount(buffer, reading, !humidity);
-      const auto suffix = amount == "--" ? std::string_view{} : humidity ? std::string_view("%")
-                            : report(card.entity, "temperature_unit").substr(0, 16);
-      auto write_reading = [&](auto& output) {
-        std::snprintf(output, sizeof(output), "%.*s%s%.*s", static_cast<int>(amount.size()), amount.data(),
-                      suffix.empty() ? "" : " ", static_cast<int>(suffix.size()), suffix.empty() ? "" : suffix.data());
+      auto write_reading = [&](auto& output, bool percent, bool append) {
+        const char* attribute = percent ? "humidity" : detail == Detail::APPARENT_TEMPERATURE
+                                                          ? "apparent_temperature" : "temperature";
+        double reading = available(primary) ? weather_reading::value(report(card.entity, attribute)) : NAN;
+        if (percent && reading > 100) reading = NAN;
+        char buffer[40];
+        const auto amount = weather_reading::format_amount(buffer, reading, !percent);
+        const auto suffix = amount == "--" ? std::string_view{} : percent ? std::string_view("%")
+                              : report(card.entity, "temperature_unit").substr(0, 16);
+        const size_t offset = append ? std::strlen(output) : 0;
+        std::snprintf(output + offset, sizeof(output) - offset, "%s%.*s%s%.*s", append ? " / " : "",
+                      static_cast<int>(amount.size()), amount.data(), suffix.empty() ? "" : " ",
+                      static_cast<int>(suffix.size()), suffix.empty() ? "" : suffix.data());
       };
-      if (result.formatted_label) write_reading(result.number);
-      else write_reading(result.text);
+      auto write_detail = [&](auto& output) {
+        write_reading(output, humidity, false);
+        if (both) write_reading(output, true, true);
+      };
+      if (result.formatted_label) write_detail(result.number);
+      else write_detail(result.text);
       result.formatted_sublabel = true;
       return result;
     }
@@ -1596,7 +1612,11 @@ static BasicCardState read_basic_card_base(
       rules.remove_prefix(record.state_size);
     }
   }
-  if ((card.kind == BasicCardKind::LIGHT || card.kind == BasicCardKind::FAN_CONTROL) &&
+  const bool folder_light = card.kind == BasicCardKind::FOLDER &&
+      (card.supporting_information == BasicSupportingInformation::POWER ||
+       card.supporting_information == BasicSupportingInformation::BRIGHTNESS ||
+       card.supporting_information == BasicSupportingInformation::TEMPERATURE);
+  if ((folder_light || card.kind == BasicCardKind::LIGHT || card.kind == BasicCardKind::FAN_CONTROL) &&
       card.supporting_information != BasicSupportingInformation::OFF) {
     if (!available(primary) || primary.value.empty() || !result.on) {
       const char* key = !available(primary) || primary.value.empty() ? "Unavailable" : "Off";
@@ -1659,9 +1679,8 @@ static BasicCardState read_basic_card_base(
       result.fill_percent=available(primary)&&(equal_state(primary.value,"closed")||equal_state(primary.value,"closing"))?100:0;
     }
   }
-  if (card.kind == BasicCardKind::STATUS) {
-    const bool known = available(primary) && !equal_state(primary.value, {}) &&
-        !equal_state(primary.value, "unknown") && !equal_state(primary.value, "unavailable");
+  if (card.kind == BasicCardKind::STATUS || card.presence) {
+    const bool known = available(primary) && !equal_state(primary.value, {});
     if (card.presence && known) result.on |= equal_state(primary.value, "detected");
     if (card.show_status) {
       const char* key = !known ? "Unavailable" : card.presence ? (result.on ? "Detected" : "Clear")
@@ -1671,9 +1690,10 @@ static BasicCardState read_basic_card_base(
     }
   }
   if(action_number)result.on=false;
-  if(card.kind==BasicCardKind::FOLDER) {
-    result.on=card.folder_mode==BasicFolderMode::ENTITY||card.folder_mode==BasicFolderMode::CLIMATE||card.folder_mode==BasicFolderMode::MOWER?
-      read_basic_indicator(handle,card.entity,state,card.folder_mode):false;
+  // Entity folders already have the same primary state as a regular card.
+  if (card.kind == BasicCardKind::FOLDER && card.folder_mode != BasicFolderMode::ENTITY) {
+    result.on = (card.folder_mode == BasicFolderMode::CLIMATE || card.folder_mode == BasicFolderMode::MOWER) &&
+                read_basic_indicator(handle, card.entity, state, card.folder_mode);
   }
   if(!action&&result.label.empty()&&!source.empty()) {
     const auto friendly=find(state,handle,source,"friendly_name");
@@ -1695,7 +1715,9 @@ static BasicCardState read_basic_card_base(
       if(equal(card.text_input)){result.label=card.text_output;return;}
       if(equal(card.text_input_2)){result.label=card.text_output_2;return;}
     }
-    format_sensor_text(result.text,sizeof(result.text),value.value);result.formatted_label=true;
+    format_sensor_text(result.text, sizeof(result.text), value.value, HA_TEXT_SENSOR_STATE_MAX_LEN,
+                       card.kind == BasicCardKind::TEXT && card.escaped_newlines);
+    result.formatted_label = true;
   };
   if(action&&card.action_display==BasicActionDisplay::TEXT) {
     result.unit={};
@@ -1714,6 +1736,12 @@ static BasicCardState read_basic_card_base(
         result.label = localized ? localized : caption;
         result.formatted_label = false;
       }
+    }
+    if (card.shows_alarm_subpage_icon()) {
+      const auto mode = find(state, handle, card.entity, "arm_mode");
+      result.alarm.dynamic_icon =
+          primary.status == PageEntityStatus::AVAILABLE || mode.status == PageEntityStatus::AVAILABLE;
+      result.alarm.glyph = alarm_card_glyph(primary.value, mode.value);
     }
     return result;
   }
@@ -1744,8 +1772,10 @@ static BasicCardState read_basic_card_base(
       std::snprintf(result.number, sizeof(result.number), "--");
     return result;
   }
-  const auto number=action_number||card.kind==BasicCardKind::NUMBER||folder_number?primary:find(state,handle,card.sensor);
-  if((action_number||folder_number||card.kind==BasicCardKind::NUMBER || (card.kind==BasicCardKind::TOGGLE&&!card.sensor.empty()))&&available(number)) {
+  const bool primary_number = action_number || folder_number || card.kind == BasicCardKind::NUMBER;
+  const bool toggle_number = card.kind == BasicCardKind::TOGGLE && !card.sensor.empty();
+  const auto number = toggle_number ? find(state, handle, card.sensor) : primary;
+  if ((primary_number || toggle_number) && available(number)) {
     // Packed cache views have no trailing NUL. Never pass their data() directly
     // to strtof, and reject oversized input instead of reading its neighbour.
     char text[HA_TEXT_SENSOR_STATE_MAX_LEN+1];
@@ -1909,6 +1939,17 @@ void apply_card_supporting_information(BasicCardState& result, const BasicCardDe
     }
     const auto source = kind == BasicCardKind::TOGGLE || kind == BasicCardKind::ACTION ? card.entity : card.sensor;
     stable_title(source, kind == BasicCardKind::FOLDER ? "Subpage" : kind == BasicCardKind::ACTION ? "Action" : "Sensor");
+  } else if (kind == BasicCardKind::FOLDER && (detail == Detail::STATE || detail == Detail::STATUS)) {
+    if (card.presence) return;  // Already formatted with the regular presence card.
+    const auto primary = find(state, handle, card.entity);
+    if (card.folder_mode == BasicFolderMode::ALARM && !result.formatted_label) {
+      result.sublabel = result.label;
+    } else if (available(primary)) {
+      format_reading(primary.value);
+    } else {
+      result.sublabel = translated("Unavailable");
+    }
+    stable_title(card.entity, "Subpage");
   } else if (detail == Detail::STATUS) {
     if (kind == BasicCardKind::TIMER || kind == BasicCardKind::FAN_SWITCH ||
         kind == BasicCardKind::FAN_OSCILLATE || kind == BasicCardKind::FAN_DIRECTION) return;
@@ -1979,6 +2020,7 @@ void apply_card_supporting_information(BasicCardState& result, const BasicCardDe
       result.sublabel = "--";
     stable_title(card.entity, "Cover");
   } else if (detail == Detail::BATTERY) {
+    if (kind == BasicCardKind::FOLDER) stable_title(card.entity, "Subpage");
     const auto battery = card.time_unit.empty() ? PageEntityValue{} : find(state, handle, card.time_unit);
     uint8_t percent;
     const auto reading = [&](const PageEntityValue& value) {

@@ -1,8 +1,5 @@
 import { eventStreamEnabled } from "./api/panel_fetch";
 import { reviewBindingRepair } from "./application/binding_repair_review";
-import { createRoomLayoutReview } from "./application/room_layout_review";
-import { createLayoutCopyReview } from "./application/layout_copy_review";
-import { buttonConfigDisabledForDevice } from "./features/preview";
 import { reviewEspControlDraft } from "./application/espcontrol_mcp_review";
 import { resetAwareFetch } from "./api/reset_session";
 import type { CardConfig } from "./contracts/types";
@@ -124,6 +121,7 @@ import { registerGarageCardTypes } from "./cards/garage";
 import { registerGateCardTypes } from "./cards/gate";
 import { registerImageCardTypes } from "./cards/image";
 import { registerWifiQrCardTypes } from "./cards/wifi_qr";
+import { gpioRelayOptions, gpioRelayRequest, gpioRelayProfileSupported } from "./application/gpio_relays";
 import { registerInternalCardTypes } from "./cards/internal";
 import { registerLawnMowerCardTypes } from "./cards/lawn_mower";
 import { registerLightTemperatureCardTypes } from "./cards/light_temperature";
@@ -164,7 +162,7 @@ function registerCards(context: ApplicationContext) {
     renderPreview: () => context.controllers.preview.renderDraft(),
     renderButtonSettings: (force?: boolean) => context.controllers.buttonSettings.render(force),
   };
-  const coverLikeCards = createCoverLikeCardRegistration(registry, context.controllers.renderQueue, fields, cardUi);
+  const coverLikeCards = createCoverLikeCardRegistration(registry, fields, cardUi);
   registerActionCardTypes(registry, context.configuration.confirmationOptions, context.controllers.entityState, fields, cardUi);
   registerAlarmCardTypes(registry, context.configuration.accessClimateAlarm, context.controllers.renderQueue, fields, cardUi);
   registerTimerCardTypes(registry, fields);
@@ -190,7 +188,7 @@ function registerCards(context: ApplicationContext) {
     coverLikeCards.register,
     context.configuration.accessClimateAlarm,
   );
-  registerImageCardTypes(
+  const renderImageSettings = registerImageCardTypes(
     registry,
     context.configuration.imageOptions,
     fields,
@@ -203,6 +201,9 @@ function registerCards(context: ApplicationContext) {
     context.dom.document,
     fields,
   );
+  registerInternalCardTypes(registry, createConfigInternalRelayOptionsFeature({}, gpioRelayOptions),
+    context.dom.document, fields, "gpio_relay");
+  if (gpioRelayProfileSupported(context.device.id)) void gpioRelayRequest(context.dom.fetch).catch(() => {});
   registerLawnMowerCardTypes(registry, context.configuration.robotOptions, fields, cardUi);
   const lightCards = registerLightTemperatureCardTypes(registry, context.configuration.modalTabs, fields, cardUi);
   registerLockCardTypes(registry, context.configuration.lockOptions, fields, cardUi);
@@ -217,7 +218,9 @@ function registerCards(context: ApplicationContext) {
   registerSwitchCardTypes(registry, context.configuration.confirmationOptions, lightCards, fields);
   registerTimezoneCardTypes(registry, context.configuration.dateTimeOptions, context.dom.document, fields);
   registerVacuumCardTypes(registry, context.configuration.robotOptions, fields, cardUi);
-  const weatherCards = registerWeatherCardTypes(registry, context.configuration.weatherOptions, context.controllers.clockBarState, fields, cardUi);
+  const weatherCards = registerWeatherCardTypes(
+    registry, context.configuration.weatherOptions, context.controllers.clockBarState, fields, cardUi, renderImageSettings,
+  );
   registerWeatherForecastCardTypes(registry, weatherCards, context.controllers.clockBarState, fields);
   registerWebhookCardTypes(registry, context.configuration.webhookOptions, fields, cardUi);
   return lightCards;
@@ -664,6 +667,8 @@ function composeApplicationContext(): ApplicationContext {
   const nativeTransfers = createNativePageTransfersFeature({
     native: nativePanelConfig, editor: () => nativePages, layout, api: requestApi, grid, shell,
     validate: (entries, target, moving) => {
+      if (target && entries.some(entry => entry.button.type === "subpage"))
+        throw new Error("Subpage cards can only be placed on the home screen.");
       let images = 0;
       const checkCard = (button: CardConfig, inSubpage: boolean) => {
         const definition = cards.definitions[button.type || ""];
@@ -715,15 +720,6 @@ function composeApplicationContext(): ApplicationContext {
     openCardSettings: (slot) => buttonSettings.openCardSettings(slot),
     openVoiceServicesSettings: () => settingsHelpers.openVoiceServicesSettings(),
     addSlot: (position) => interactions.addSlot(position),
-    suggestRoomLayout: createRoomLayoutReview({
-      dom, layout, native: nativePanelConfig, catalog: entityCatalog, shell, api: requestApi, grid,
-      prepare: (card, inFolder) => {
-        const definition = cards.definitions[card.type];
-        if (!definition || definition.isAvailable?.() === false || preview.configDisabled(card) ||
-            (inFolder && !preview.registryValue(definition, "allowInSubpage", false))) return null;
-        return configurationCodec.normalizeButtonConfig(card);
-      },
-    }),
     addSubpageSlot: (position) => interactions.addSubpageSlot(position),
     duplicateCards: (slots) => interactions.duplicateCards(slots),
     deleteSlot: (slot) => interactions.deleteSlot(slot),
@@ -976,15 +972,6 @@ function composeApplicationContext(): ApplicationContext {
     nativePanelConfig,
     exportBackup: backupApplication.exportConfig,
     importBackup: backupApplication.importConfig,
-    copyLayout: createLayoutCopyReview({
-      dom, layout, native: nativePanelConfig, files: backupFile, catalog: entityCatalog,
-      shell, api: requestApi, grid,
-      supports: (card) => {
-        const definition = cards.definitions[card.type];
-        return (!card.type || !!definition) && definition?.isAvailable?.() !== false &&
-          !buttonConfigDisabledForDevice(cards.definitions, layout.config.disabledCardTypes || [], card);
-      },
-    }),
   }, runtime, firmwareVersion, firmwareUpdate, c6Firmware, shell, requestApi,
   stateLoader, firmwarePostApi, artworkPostApi, publicFirmwareInstall, fields,
   settingsHelpers);

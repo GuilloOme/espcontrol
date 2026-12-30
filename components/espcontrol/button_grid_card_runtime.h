@@ -54,6 +54,7 @@ inline Family family_for_runtime_type(espcontrol::card_runtime::CardTypeId type)
     case Type::IMAGE: return Family::IMAGE;
     case Type::WIFI_QR:
     case Type::WIFI_QR_CARD: return Family::WIFI_QR;
+    case Type::GPIO_RELAY:
     case Type::INTERNAL: return Family::INTERNAL;
     case Type::LIGHT_CONTROL: return Family::LIGHT_CONTROL;
     case Type::LIGHT_TEMPERATURE: return Family::LIGHT_TEMPERATURE;
@@ -290,6 +291,10 @@ constexpr const char *card_runtime_option_name_image_icon() {
 
 constexpr const char *card_runtime_option_name_image_modal_mode() {
   return CARD_CONTRACT_OPTION_NAME_IMAGE_MODAL_MODE;
+}
+
+constexpr const char *card_runtime_option_name_weather_radar() {
+  return CARD_CONTRACT_OPTION_NAME_WEATHER_RADAR;
 }
 
 constexpr const char *card_runtime_option_name_media_cover_art() {

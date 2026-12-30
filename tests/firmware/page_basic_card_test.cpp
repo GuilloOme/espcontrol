@@ -54,6 +54,70 @@ struct Fixture {
   }
   std::array<uint8_t,8192>document{};size_t size{0};alignas(std::max_align_t)std::array<uint8_t,32768>arena{};PageStore store;
 };
+void subpage_presets(const DeviceUiLimits &limits) {
+  Fixture climate(limits, "climate.room;Heating;Thermostat;Auto;indicator;;subpage;;"
+                         "subpage_kind=climate,label_display=actual,number_display=target");
+  Fixture duration(limits, ";Runtime;Auto;Auto;sensor.runtime;;subpage;time;"
+                          "subpage_kind=sensor,time_unit=minutes");
+  Fixture icon(limits, ";Status;Lightbulb Off;Lightbulb;binary_sensor.room;;subpage;icon;"
+                      "subpage_kind=sensor,active_color");
+  Fixture text(limits, ";Warnings;Auto;Auto;input_text.warnings;;subpage;text;"
+                      "subpage_kind=sensor,escaped_newlines");
+  TextPool pool;
+  BasicCardDefinition definition;
+  assert(prepare_basic_card(climate.store, 0, definition, &pool));
+  assert(definition.opens_subpage() && !definition.ha_input && definition.kind == BasicCardKind::CLIMATE);
+  assert(definition.climate.label == ClimateCardLabel::ACTUAL &&
+         definition.climate.number == ClimateCardNumber::TARGET);
+  PageCardDependencies dependencies;
+  Arena arena;
+  Subscriptions subscriptions;
+  PageEntityStateRuntime state(dependencies, arena, subscriptions, {32, 32, 2048});
+  assert(state.prepare(climate.store));
+  state.activate_prepared(climate.store);
+  subscriptions.send("climate.room", "", "heat");
+  subscriptions.send("climate.room", "temperature", "21");
+  const auto view = read_basic_card(definition, {17, 0}, state);
+  assert(view.numeric && std::string_view(view.number) == "21");
+
+  assert(prepare_basic_card(duration.store, 0, definition, &pool));
+  assert(definition.opens_subpage() && definition.kind == BasicCardKind::DURATION);
+  assert(definition.time_unit == "minutes");
+  assert(prepare_basic_card(icon.store, 0, definition, &pool));
+  assert(definition.opens_subpage() && definition.kind == BasicCardKind::ICON);
+  assert(definition.icon_on == "Lightbulb" && definition.active_color);
+  assert(prepare_basic_card(text.store, 0, definition, &pool));
+  assert(definition.opens_subpage() && definition.kind == BasicCardKind::TEXT);
+  assert(definition.escaped_newlines);
+  assert(state.prepare(text.store));
+  state.activate_prepared(text.store);
+  subscriptions.send("input_text.warnings", "", R"(rain\n\nwind)");
+  assert(std::string_view(read_basic_card(definition, {17, 0}, state).text) == "Rain\n\nWind");
+
+  struct DetailCase {
+    const char *preset, *mode, *entity, *primary, *attribute, *reading, *expected;
+  };
+  for (const auto& test : std::initializer_list<DetailCase>{
+      {"lights", "brightness", "light.desk", "on", "brightness", "255", "100%"},
+      {"lights", "temperature", "light.desk", "on", "color_temp_kelvin", "3000", "3000 K"},
+      {"vacuum", "battery", "vacuum.flat", "cleaning", "battery_level", "54", "54%"},
+      {"lawn_mower", "battery", "lawn_mower.yard", "mowing", "battery_level", "78", "78%"},
+      {"cover", "tilt", "cover.desk", "open", "current_tilt_position", "65", "65% tilt"},
+      {"lock", "status", "lock.door", "locked", "", "", "Locked"},
+      {"media", "state", "media_player.room", "playing", "", "", "Playing"},
+  }) {
+    Fixture folder(limits, std::string(test.entity) + ";Room;;;indicator;;subpage;;subpage_kind=" +
+                   test.preset + ",supporting_information=" + test.mode);
+    assert(prepare_basic_card(folder.store, 0, definition, &pool) && definition.opens_subpage() && !definition.ha_input);
+    assert(state.prepare(folder.store));
+    state.activate_prepared(folder.store);
+    subscriptions.send(test.entity, "", test.primary);
+    if (*test.attribute) subscriptions.send(test.entity, test.attribute, test.reading);
+    const auto result = read_basic_card(definition, {17, 0}, state);
+    assert(result.label == "Room" && result.supporting_text() == test.expected);
+  }
+}
+
 void display_text() {
   char buffer[32];const auto before=allocations;
   assert(copy_display_text(buffer,sizeof(buffer),u8"Ṣade ṣ").bytes==6);assert(std::strcmp(buffer,"Sade s")==0);
@@ -122,20 +186,37 @@ void profile(const DeviceUiLimits &limits) {
 
   for (const auto* type : {"wifi_qr", "wifi_qr_card"}) {
     Fixture wifi(limits, std::string("switch.guest;Connect;Auto;Auto;;;") + type +
-                             ";;ssid64=R3Vlc3Q,security=open,card_off_color=336699");
+                             ";;ssid64=R3Vlc3Q,security=open,portal_pass64=MTIzNA,card_off_color=336699");
     TextPool text;
     BasicCardDefinition qr;
     assert(prepare_basic_card(wifi.store, 0, qr, &text));
     assert(qr.kind == BasicCardKind::WIFI_QR && qr.qr_tile == (std::strcmp(type, "wifi_qr_card") == 0));
     assert(qr.qr_payload() == "WIFI:T:nopass;S:Guest;H:false;;" && qr.icon == "Wifi");
-    assert(qr.label.empty() && std::strcmp(qr.default_label, "Connect") == 0 && qr.push_feedback);
+    assert(qr.label.empty() && qr.default_label_is_key && qr.push_feedback);
     assert(!qr.active_color && qr.sensor.empty() && qr.unit.empty());
     assert(qr.qr_payload().data() >= text.text.data() &&
            qr.qr_payload().data() < text.text.data() + text.used);
+
+    PageCardDependencies dependencies;
+    Arena arena;
+    Subscriptions subscriptions;
+    PageEntityStateRuntime state(dependencies, arena, subscriptions, {32, 32, 2048});
+    const auto translate = [](const char* label) { return espcontrol_i18n(label); };
+    assert(read_basic_card(qr, {17, 0}, state, 1, "°C", translate).label == "Connect");
+    set_espcontrol_language("de");
+    assert(read_basic_card(qr, {17, 0}, state, 1, "°C", translate).label == "Verbinden");
+
+    Fixture unnamed(limits, std::string("switch.guest;;;;;;") + type +
+                               ";;ssid64=R3Vlc3Q,security=open");
+    assert(prepare_basic_card(unnamed.store, 0, qr, &text));
+    assert(read_basic_card(qr, {17, 0}, state, 1, "°C", translate).label == "Verbinden");
+
     Fixture invalid(limits,
                     std::string("switch.guest;Custom;Auto;Auto;;;") + type + ";;ssid64=bad,security=WPA");
     assert(prepare_basic_card(invalid.store, 0, qr, &text) && qr.qr_payload().empty() &&
            qr.label == "Custom");
+    assert(read_basic_card(qr, {17, 0}, state, 1, "°C", translate).label == "Custom");
+    set_espcontrol_language("en");
     assert(!prepare_basic_card(wifi.store, 0, qr));
   }
 
@@ -318,6 +399,19 @@ void profile(const DeviceUiLimits &limits) {
   Fixture folder_entity(limits,"light.room;Room;;;indicator;;subpage;;");assert(prepare_basic_card(folder_entity.store,0,definition));assert(definition.folder_mode==BasicFolderMode::ENTITY);
   assert(state.prepare(folder_entity.store));state.activate_prepared(folder_entity.store);subs.send("light.room","","on");assert(read_basic_card(definition,{17,0},state).on);
   subs.send("light.room","","unavailable");assert(!read_basic_card(definition,{17,0},state).on);
+  Fixture presence(limits,"binary_sensor.room;Room;;;indicator;;subpage;;subpage_kind=presence,supporting_information=status");
+  assert(prepare_basic_card(presence.store,0,definition) && definition.opens_subpage());
+  assert(state.prepare(presence.store));state.activate_prepared(presence.store);
+  for (const auto* report : {"on", "detected", "off", "unknown", "unavailable"}) {
+    subs.send("binary_sensor.room", "", report);
+    const auto count = allocations;
+    value = read_basic_card(definition, {17,0}, state);
+    const auto raw = std::string_view(report);
+    const bool active = raw == "on" || raw == "detected";
+    assert(value.on == active && value.label == "Room");
+    assert(value.supporting_text() == (active ? "Detected" : raw == "off" ? "Clear" : "Unavailable"));
+    assert(allocations == count);
+  }
   Fixture folder_climate(limits,"climate.room;Room;;;indicator;;subpage;;subpage_kind=climate");assert(prepare_basic_card(folder_climate.store,0,definition));assert(definition.folder_mode==BasicFolderMode::CLIMATE);
   assert(state.prepare(folder_climate.store));state.activate_prepared(folder_climate.store);subs.send("climate.room","","heat");assert(!read_basic_card(definition,{17,0},state).on);
   for(const auto working:{"heating","cooling","drying","fan"}){subs.send("climate.room","hvac_action",working);assert(read_basic_card(definition,{17,0},state).on);}
@@ -431,6 +525,13 @@ void climate_profile(const DeviceUiLimits &limits) {
         : (selected == "target" && shown != "target") || (selected == "label" && shown == "actual")
             ? "Target 20.20°C" : "Heating";
     assert(std::strcmp(value.text,expected)==0);
+    set_espcontrol_language("nb");
+    auto localized = read_basic_card(definition, {17, 0}, state, 2, u8"°C", espcontrol_i18n);
+    const auto expected_nb = selected == "actual" && shown != "actual" ? "Faktisk -2.40°C"
+        : (selected == "target" && shown != "target") || (selected == "label" && shown == "actual")
+            ? "Mål 20.20°C" : "Varmer";
+    assert(std::strcmp(localized.text, expected_nb) == 0);
+    set_espcontrol_language("en");
   }
 }
 
@@ -1826,6 +1927,31 @@ void weather_profile(const DeviceUiLimits &limits) {
   value = read_basic_card(definition, {17, 0}, state);
   assert(value.formatted_label && std::string_view(value.text) == "Partly Cloudy Night");
   assert(value.supporting_text() == "--");
+  for (const bool folder : {false, true}) {
+    Fixture combined(limits, folder
+        ? "weather.home;Local;;;indicator;;subpage;;supporting_information=temperature_humidity,subpage_kind=weather"
+        : "weather.home;;;;;;weather;;supporting_information=temperature_humidity");
+    assert(prepare_basic_card(combined.store, 0, definition) && state.prepare(combined.store));
+    assert(definition.opens_subpage() == folder);
+    state.activate_prepared(combined.store);
+    transport.send("weather.home", "", "sunny");
+    transport.send("weather.home", "temperature", "-2.50");
+    transport.send("weather.home", "temperature_unit", "°C");
+    assert(read_basic_card(definition, {17, 0}, state).supporting_text() == "-2.5 °C / --");
+    transport.send("weather.home", "humidity", "61");
+    value = read_basic_card(definition, {17, 0}, state);
+    assert(value.label == "Sunny" && value.supporting_text() == "-2.5 °C / 61 %");
+    transport.send("weather.home", "", "custom__condition");
+    value = read_basic_card(definition, {17, 0}, state);
+    assert(value.formatted_label && std::string_view(value.text) == "Custom Condition");
+    assert(value.supporting_text() == "-2.5 °C / 61 %");
+    transport.send("weather.home", "humidity", "101");
+    assert(read_basic_card(definition, {17, 0}, state).supporting_text() == "-2.5 °C / --");
+  }
+  Fixture week(limits, "weather.home;Local;;;indicator;;subpage;daily;subpage_kind=weather");
+  assert(prepare_basic_card(week.store, 0, definition) && definition.opens_subpage());
+  assert(basic_card_is_forecast(week.store, 0) == card_runtime_weather_forecast_supported());
+  assert((definition.kind == BasicCardKind::FORECAST) == card_runtime_weather_forecast_supported());
   Fixture empty(limits,";;;;;;weather;0;");assert(prepare_basic_card(empty.store,0,definition));assert(state.prepare(empty.store));state.activate_prepared(empty.store);value=read_basic_card(definition,{17,0},state);assert(value.label=="Cloudy");
   Fixture forecast(limits,"weather.home;;;;;;weather;daily;");
   if (card_runtime_weather_forecast_supported()) {
@@ -2274,6 +2400,7 @@ int main() {
   for (const auto& limits : DEVICE_UI_PROFILES) {
     profile(limits);
     climate_profile(limits);
+    subpage_presets(limits);
     status_actions_profile(limits);
     control_profile(limits);
     indicator_eligibility(limits);

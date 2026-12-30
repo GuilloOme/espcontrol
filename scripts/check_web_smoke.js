@@ -1420,7 +1420,7 @@ assert(subpagePresencePreview.labelHtml.includes("mdi-chevron-right"), "presence
   ["alarm", "alarm_control_panel.home", "mdi-shield-home", "Alarm"],
   ["vacuum", "vacuum.downstairs", "mdi-robot-vacuum", "Vacuum"],
   ["lawn_mower", "lawn_mower.backyard", "mdi-robot-mower", "Lawn Mower"],
-  ["weather", "weather.home", "mdi-weather-partly-cloudy", "Weather"],
+  ["weather", "weather.home", "mdi-weather-cloudy", "Cloudy"],
 ].forEach(([kind, entity, iconClass, label]) => {
   const preview = hooks.buttonTypePreviewFor("subpage", {
     entity,
@@ -1434,6 +1434,9 @@ assert(subpagePresencePreview.labelHtml.includes("mdi-chevron-right"), "presence
 });
 
 assert(hooks.buttonTypePickerKeysFor(false).includes("lawn_mower"), "lawn mower cards are available in the main picker");
+assert.deepStrictEqual(plain(hooks.buttonTypePickerKeysFor(true)),
+  plain(hooks.buttonTypePickerKeysFor(false)).filter(key => key !== "subpage"),
+  "subpages offer every home card except a further subpage");
 assert(hooks.buttonTypePickerKeysFor(true).includes("lawn_mower"), "lawn mower cards are available in subpages");
 assert.deepStrictEqual(plain(hooks.buttonTypeDefaultConfig("lawn_mower")), {
   entity: "",
@@ -1664,6 +1667,7 @@ assert.strictEqual(hooks.firmwareVersionFromMetadata({ project_version: "v1.12.1
 assert.strictEqual(hooks.firmwareVersionFromMetadata({ version: "dev" }), "dev");
 const publicManifest = {
   version: "v1.12.0",
+  release_date: "2026-12-11",
   builds: [{
     chipFamily: "ESP32-P4",
     ota: {
@@ -1675,6 +1679,7 @@ const publicManifest = {
 };
 assert.deepStrictEqual(plain(hooks.firmwareInfoFromPublicManifest(publicManifest)), {
   latest_version: "v1.12.0",
+  release_date: "2026-12-11",
   release_url: "https://github.com/jtenniswood/espcontrol/releases/tag/v1.12.0",
   ota_url: "https://jtenniswood.github.io/espcontrol/firmware/guition-esp32-p4-jc1060p470/guition-esp32-p4-jc1060p470.ota.bin",
   ota_filename: "guition-esp32-p4-jc1060p470.ota.bin",
@@ -1691,6 +1696,7 @@ const publicVersionIndex = {
   device: "guition-esp32-p4-jc1060p470",
   versions: [{
     version: "v1.12.0",
+    release_date: "2026-12-11",
     release_url: "https://github.com/jtenniswood/espcontrol/releases/tag/v1.12.0",
     ota: {
       path: "guition-esp32-p4-jc1060p470.ota.bin",
@@ -1707,12 +1713,14 @@ const publicVersionIndex = {
 };
 assert.deepStrictEqual(plain(hooks.firmwareInfosFromPublicVersions(publicVersionIndex)), [{
   latest_version: "v1.12.0",
+  release_date: "2026-12-11",
   release_url: "https://github.com/jtenniswood/espcontrol/releases/tag/v1.12.0",
   ota_url: "https://jtenniswood.github.io/espcontrol/firmware/guition-esp32-p4-jc1060p470/guition-esp32-p4-jc1060p470.ota.bin",
   ota_filename: "guition-esp32-p4-jc1060p470.ota.bin",
   ota_md5: "0123456789abcdef0123456789abcdef",
 }, {
   latest_version: "v1.11.0",
+  release_date: "",
   release_url: "https://github.com/jtenniswood/espcontrol/releases/tag/v1.11.0",
   ota_url: "https://jtenniswood.github.io/espcontrol/firmware/guition-esp32-p4-jc1060p470/versions/v1.11.0/guition-esp32-p4-jc1060p470.ota.bin",
   ota_filename: "guition-esp32-p4-jc1060p470.ota.bin",

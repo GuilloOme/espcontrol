@@ -837,10 +837,10 @@ struct Fixture {
       assert(writer.finish(&size)==PanelConfigStatus::OK);
       assert(PageStore::stage_v1(document.data(),size,limits,11,arena.data(),arena.size(),&store)==PageStoreStatus::OK);return;
     }
-    button(1,";Rooms;Home;Lightbulb;indicator;;subpage;;");
+    button(1,";Rooms;None;Lightbulb;indicator;;subpage;;");
     button(2,"light.main;;Lightbulb;Lightbulb;sensor.temp; C ;;1;card_off_color=336699");
     button(3,unsupported?"media_player.test;;;;control_modal;;media;;":";;Gauge;Gauge;sensor.temp;°C;sensor;1;active_color");
-    button(4,";;;;sensor.message;;sensor;text;state_labels,state_input=active,state_output="+std::string(600,'x'));
+    button(4,";;None;;sensor.message;;sensor;text;state_labels,state_input=active,state_output="+std::string(600,'x'));
     button(5,";Timer;;;sensor.timer;;sensor;time;");
     button(6,"switch.cycle;Standby;Auto;Auto;sensor.message;;;text;");
     std::string child="~B=Go%20Home:FFFFFF,1,2,3,4|S,,Child,Auto,Auto,sensor.temp,°C,1,|,light.child,Child switch,Auto,Auto,,,,|S,,Message,Auto,Auto,sensor.message,,text,|HC,climate.room,Climate,Auto,Lightbulb,,,0,label_display=status%2Cnumber_display=target%2Ctemperature_step=0.5|,light.omitted,Omitted,Auto,Auto,,,,";
@@ -867,6 +867,7 @@ template<size_t Slots>struct Actions {
   PageRendererRuntime<Slots> *renderer{nullptr};size_t toggles{0},climates{0},commands{0},icon_resolves{0},seeks{0};uint8_t seek_percent{0};float seek_duration{0};PageId seek_page{NO_PAGE};PageBindingToken last;char entity[64]{};
   static const char* icon(void* owner, std::string_view name, std::string_view) {
     ++static_cast<Actions*>(owner)->icon_resolves;
+    if (name == "None") return "";
     return name == "Robot Vacuum"               ? "VAC_NORMAL"
            : name == "Robot Vacuum Alert"       ? "VAC_ALERT"
            : name == "Robot Vacuum Off"         ? "VAC_OFF"
@@ -993,7 +994,11 @@ template<size_t Slots>void profile(const DeviceUiLimits &limits) {
     renderer.update_visible();
     subscriptions.send("light.omitted","","on");renderer.update_visible();
     assert(!lv_obj_has_state(widgets[0].button,LV_STATE_CHECKED));
+    assert(lv_obj_has_flag(widgets[0].icon, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_has_flag(widgets[3].icon, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_get_style_margin_top(widgets[3].label, LV_PART_MAIN) == 0);
     subscriptions.send("light.child","","on");renderer.update_visible();
+    assert(!lv_obj_has_flag(widgets[0].icon, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_has_state(widgets[0].button,LV_STATE_CHECKED));
     assert(std::strcmp(lv_label_get_text(widgets[0].icon),"ON")==0);
     assert(std::strcmp(lv_label_get_text(widgets[3].label),"Pre Wash")==0);
@@ -1007,13 +1012,21 @@ template<size_t Slots>void profile(const DeviceUiLimits &limits) {
     assert(std::strcmp(lv_label_get_text(widgets[1].value),"21.4")==0);
     assert(std::strcmp(lv_label_get_text(widgets[1].unit),"C")==0);
     assert(lv_obj_has_state(widgets[1].button,LV_STATE_CHECKED));
-    click(widgets[1].button);assert(actions.toggles==1&&std::strcmp(actions.entity,"light.main")==0);
+    lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.toggles == 1 && std::strcmp(actions.entity, "light.main") == 0);
+    lv_obj_send_event(widgets[1].button, LV_EVENT_RELEASED, nullptr);
+    lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
+    assert(actions.toggles == 1);
     const auto child=fixture.store.card(0)->target;
     // A press begun on a root control must not trigger a child control when
     // CLICKED is delivered after the slot has been rebound.
     lv_obj_send_event(widgets[2].button,LV_EVENT_PRESSED,nullptr);assert(renderer.open_page(child));renderer.update_visible();
     lv_obj_send_event(widgets[2].button,LV_EVENT_CLICKED,nullptr);assert(actions.toggles==1);
-    click(widgets[2].button);assert(actions.toggles==2&&std::strcmp(actions.entity,"light.child")==0);
+    lv_obj_send_event(widgets[2].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.toggles == 2 && std::strcmp(actions.entity, "light.child") == 0);
+    lv_obj_send_event(widgets[2].button, LV_EVENT_CLICKED, nullptr);
+    assert(actions.toggles == 2);
+    assert(!lv_obj_has_flag(widgets[3].icon, LV_OBJ_FLAG_HIDDEN));
     subscriptions.send("climate.room","","cool");subscriptions.send("climate.room","hvac_action","cooling");
     subscriptions.send("climate.room","supported_features","426");subscriptions.send("climate.room","target_temp_low","65");subscriptions.send("climate.room","target_temp_high","75");renderer.update_visible();
     assert(std::strcmp(lv_label_get_text(widgets[4].value),"65.0-75.0")==0);
@@ -1024,8 +1037,9 @@ template<size_t Slots>void profile(const DeviceUiLimits &limits) {
     subscriptions.send("climate.room","hvac_action","idle");renderer.update_visible();
     assert(!lv_obj_has_state(widgets[4].button,LV_STATE_CHECKED)&&std::strcmp(lv_label_get_text(widgets[4].icon),"Idle")==0);
     lv_obj_send_event(widgets[4].button,LV_EVENT_PRESSED,nullptr);
-    assert(renderer.back());renderer.update_visible();lv_obj_send_event(widgets[4].button,LV_EVENT_CLICKED,nullptr);assert(actions.climates==1);
-    assert(renderer.open_page(child));renderer.update_visible();lv_obj_send_event(widgets[4].button,LV_EVENT_CLICKED,nullptr);assert(actions.climates==1);
+    assert(actions.climates == 2 && renderer.valid(actions.last));
+    assert(renderer.back());renderer.update_visible();lv_obj_send_event(widgets[4].button,LV_EVENT_CLICKED,nullptr);assert(actions.climates==2);
+    assert(renderer.open_page(child));renderer.update_visible();lv_obj_send_event(widgets[4].button,LV_EVENT_CLICKED,nullptr);assert(actions.climates==2);
     assert(std::strcmp(lv_label_get_text(widgets[0].label),"Go Home")==0);
     click(widgets[0].button);assert(renderer.active_page()==0);renderer.update_visible();
     // Warm every configured type/state before checking LVGL's own allocations.
@@ -1295,15 +1309,18 @@ template<size_t Slots>void control_profile(const DeviceUiLimits &limits) {
     click(widgets[3].button);assert(actions.commands==1&&renderer.valid(actions.last));
     const auto fan_token=renderer.binding(3);
     lv_obj_send_event(widgets[3].button,LV_EVENT_PRESSED,nullptr);
+    assert(actions.commands == 2 && renderer.valid(actions.last));
     const auto fan_child=fixture.store.card(0)->target;assert(renderer.open_page(fan_child));
     renderer.update_visible();lv_obj_send_event(widgets[3].button,LV_EVENT_CLICKED,nullptr);
-    assert(actions.commands==1&&!renderer.valid(fan_token));assert(renderer.back());renderer.update_visible();
+    assert(actions.commands==2&&!renderer.valid(fan_token));assert(renderer.back());renderer.update_visible();
     subscriptions.send("fan.room","","off");renderer.update_visible();
     assert(!lv_obj_has_state(widgets[3].button,LV_STATE_CHECKED));
     subscriptions.send("fan.room","","on");renderer.update_visible();
-    click(widgets[1].button);assert(actions.commands==2&&renderer.valid(actions.last));
-    const auto child=fixture.store.card(0)->target;lv_obj_send_event(widgets[1].button,LV_EVENT_PRESSED,nullptr);assert(renderer.open_page(child));renderer.update_visible();lv_obj_update_layout(page);lv_obj_send_event(widgets[1].button,LV_EVENT_CLICKED,nullptr);assert(actions.commands==2);assert(lv_obj_has_flag(widgets[1].fill,LV_OBJ_FLAG_HIDDEN));assert(!lv_obj_has_flag(widgets[2].fill,LV_OBJ_FLAG_HIDDEN));assert(lv_obj_get_height(widgets[2].fill)==lv_obj_get_height(widgets[2].button)*75/100);
-    subscriptions.send("cover.room","current_position","70");subscriptions.send("cover.room","current_position","bad");renderer.update_visible();lv_obj_update_layout(page);assert(lv_obj_get_height(widgets[2].fill)==lv_obj_get_height(widgets[2].button)*30/100);click(widgets[2].button);assert(actions.commands==3);assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);assert(renderer.open_page(child));renderer.update_visible();assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);
+    click(widgets[1].button);assert(actions.commands==3&&renderer.valid(actions.last));
+    const auto child=fixture.store.card(0)->target;lv_obj_send_event(widgets[1].button,LV_EVENT_PRESSED,nullptr);
+    assert(actions.commands == 4 && renderer.valid(actions.last));
+    assert(renderer.open_page(child));renderer.update_visible();lv_obj_update_layout(page);lv_obj_send_event(widgets[1].button,LV_EVENT_CLICKED,nullptr);assert(actions.commands==4);assert(lv_obj_has_flag(widgets[1].fill,LV_OBJ_FLAG_HIDDEN));assert(!lv_obj_has_flag(widgets[2].fill,LV_OBJ_FLAG_HIDDEN));assert(lv_obj_get_height(widgets[2].fill)==lv_obj_get_height(widgets[2].button)*75/100);
+    subscriptions.send("cover.room","current_position","70");subscriptions.send("cover.room","current_position","bad");renderer.update_visible();lv_obj_update_layout(page);assert(lv_obj_get_height(widgets[2].fill)==lv_obj_get_height(widgets[2].button)*30/100);click(widgets[2].button);assert(actions.commands==5);assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);assert(renderer.open_page(child));renderer.update_visible();assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);
     const auto cpp=cpp_allocations,reservations=arena.allocations,descriptors=cache.memory().descriptor_adds,retained=lv_live_bytes,channels=subscriptions.bindings.size();
     for(size_t n=0;n<1000;++n){assert(renderer.open_page(child));renderer.update_visible();lv_obj_update_layout(page);assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);assert(cpp_allocations==cpp&&arena.allocations==reservations&&cache.memory().descriptor_adds==descriptors&&subscriptions.bindings.size()==channels&&lv_live_bytes==retained);}
     ++subscriptions.generation;renderer.update_visible();lv_obj_update_layout(page);assert(lv_obj_has_flag(widgets[1].fill,LV_OBJ_FLAG_HIDDEN)&&!lv_obj_has_state(widgets[2].button,LV_STATE_CHECKED));assert(!lv_obj_has_state(widgets[3].button,LV_STATE_CHECKED));std::printf("%s: light/cover/fan controls 1000 cycles, fixed retained resources, %zu native LVGL bytes including fill bank\n",limits.device_profile,retained);renderer.retire_active();state.retire_active();
@@ -1671,18 +1688,19 @@ void option_select_profile(const DeviceUiLimits& limits) {
     const auto child = fixture.store.card(0)->target;
     const auto old = renderer.binding(1);
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == 2 && renderer.valid(actions.last));
     assert(renderer.open_page(child));
     renderer.update_visible();
     lv_obj_update_layout(page);
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
-    assert(actions.commands == 1 && !renderer.valid(old));
+    assert(actions.commands == 2 && !renderer.valid(old));
     assert(lv_obj_get_style_text_font(widgets[1].value, LV_PART_MAIN) == LV_FONT_DEFAULT &&
            lv_obj_get_style_width(widgets[1].value, LV_PART_MAIN) == 75 &&
            lv_obj_get_style_width(widgets[1].sensor_container, LV_PART_MAIN) == 120 &&
            lv_label_get_long_mode(widgets[1].value) == LV_LABEL_LONG_CLIP);
     assert(std::strcmp(lv_label_get_text(widgets[2].value), "  Guest [Room]  ") == 0);
     click(widgets[2].button);
-    assert(actions.commands == 2 && renderer.valid(actions.last));
+    assert(actions.commands == 3 && renderer.valid(actions.last));
     assert(renderer.back());
     renderer.update_visible();
     lv_obj_update_layout(page);
@@ -1809,7 +1827,7 @@ void fan_status_profile(const DeviceUiLimits& limits) {
     assert(renderer.open_page(child));
     renderer.update_visible();
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
-    assert(actions.commands == 2 && !renderer.valid(old));
+    assert(actions.commands == 3 && !renderer.valid(old));
     fan_status_tick += 2999;
     renderer.update_visible();
     assert(std::strcmp(lv_label_get_text(widgets[1].label), "On") == 0);
@@ -1820,7 +1838,7 @@ void fan_status_profile(const DeviceUiLimits& limits) {
     subscriptions.send("fan.room", "oscillating", "bad");
     renderer.update_visible();
     click(widgets[2].button);
-    assert(actions.commands == 2);
+    assert(actions.commands == 3);
     assert(std::strcmp(lv_label_get_text(widgets[2].label), "Unsupported") == 0);
     subscriptions.send("fan.room", "oscillating", "true");
     assert(renderer.back());
@@ -1860,7 +1878,7 @@ void fan_status_profile(const DeviceUiLimits& limits) {
     assert(!lv_obj_has_state(widgets[1].button, LV_STATE_CHECKED));
     assert(std::strcmp(lv_label_get_text(widgets[1].label), "Unavailable") == 0);
     click(widgets[1].button);
-    assert(actions.commands == 2);
+    assert(actions.commands == 3);
     renderer.retire_active();
     state.retire_active();
     fan.retire_active();
@@ -2298,11 +2316,13 @@ void fan_mode_profile(const DeviceUiLimits& limits) {
     const auto child = fixture.store.card(0)->target;
     for (size_t slot : {size_t(1), size_t(2)}) {
       const auto token = renderer.binding(slot);
+      const auto expected = actions.commands + 1;
       lv_obj_send_event(widgets[slot].button, LV_EVENT_PRESSED, nullptr);
+      assert(actions.commands == expected);
       assert(renderer.open_page(child));
       renderer.update_visible();
       lv_obj_send_event(widgets[slot].button, LV_EVENT_CLICKED, nullptr);
-      assert(actions.commands == 2 && !renderer.valid(token));
+      assert(actions.commands == expected && !renderer.valid(token));
       assert(renderer.back());
       renderer.update_visible();
     }
@@ -2388,8 +2408,14 @@ template<size_t Slots>void media_action_profile(const DeviceUiLimits &limits) {
     lv_obj_send_event(widgets[2].button,LV_EVENT_RELEASED,nullptr);lv_obj_send_event(widgets[2].button,LV_EVENT_CLICKED,nullptr);assert(actions.commands==1);
     click(widgets[4].button);assert(actions.commands==2);click(widgets[3].button);assert(actions.commands==3);
     const auto child=fixture.store.card(0)->target;
-    lv_obj_send_event(widgets[1].button,LV_EVENT_PRESSED,nullptr);assert(renderer.open_page(child));renderer.update_visible();lv_obj_send_event(widgets[1].button,LV_EVENT_CLICKED,nullptr);assert(actions.commands==3);
-    click(widgets[1].button);assert(actions.commands==4);assert(renderer.back());renderer.update_visible();
+    lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == 4 && renderer.open_page(child));
+    renderer.update_visible();
+    lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
+    assert(actions.commands == 4);
+    click(widgets[1].button);
+    assert(actions.commands == 5 && renderer.back());
+    renderer.update_visible();
     subscriptions.send("media_player.room","media_content_id","other-playlist");assert(renderer.open_page(child));renderer.update_visible();assert(!lv_obj_has_state(widgets[3].button,LV_STATE_CHECKED));assert(renderer.back());renderer.update_visible();
     subscriptions.send("media_player.room","media_content_id","spotify:playlist:abcd");renderer.update_visible();
     assert(renderer.open_page(child));renderer.update_visible();assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);
@@ -3125,6 +3151,7 @@ void alarm_profile(const DeviceUiLimits& limits) {
            color(theme.surface));
     lv_obj_add_state(widgets[1].button, LV_STATE_PRESSED);
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == 1);
     assert(lv_color_to_u32(lv_obj_get_style_bg_color(widgets[1].button, LV_PART_MAIN)) ==
            color(theme.active));
     assert(lv_color_to_u32(lv_obj_get_style_text_color(widgets[1].label, LV_PART_MAIN)) ==
@@ -3191,7 +3218,6 @@ void alarm_profile(const DeviceUiLimits& limits) {
     assert(actions.commands == 2);
     click(widgets[1].button);
     assert(actions.commands == 3);  // Readonly panel remains available.
-    lv_obj_send_event(widgets[2].button, LV_EVENT_PRESSED, nullptr);
     assert(renderer.open_page(child));
     renderer.update_visible();
     lv_obj_send_event(widgets[2].button, LV_EVENT_CLICKED, nullptr);
@@ -3199,7 +3225,7 @@ void alarm_profile(const DeviceUiLimits& limits) {
     subscriptions.send("alarm_control_panel.home", "", "disarmed");
     renderer.update_visible();
     actions.seek_page = 0;
-    click(widgets[2].button);
+    lv_obj_send_event(widgets[2].button, LV_EVENT_PRESSED, nullptr);
     assert(actions.commands == 4 && renderer.active_page() == 0);
     actions.seek_page = NO_PAGE;
     theme.surface = 0xFFFFFF;
@@ -4587,10 +4613,12 @@ void light_temperature_profile(const DeviceUiLimits& limits) {
     renderer.update_visible();
     vertical_pointer(device, input, widgets[1].slider, 75, true);
     char preview[64];
+    const auto held = lv_slider_get_value(widgets[1].slider);
+    assert(held != 49);
     std::snprintf(preview, sizeof(preview), "%s", lv_label_get_text(widgets[1].value));
     subscriptions.send("light.room", "color_temp_kelvin", "5494");
     renderer.update_visible();
-    assert(lv_slider_get_value(widgets[1].slider) == 49 &&
+    assert(lv_slider_get_value(widgets[1].slider) == held &&
            std::strcmp(lv_label_get_text(widgets[1].value), preview) == 0);
     subscriptions.send("light.room", "friendly_name", "Renamed light");
     renderer.update_visible();
@@ -5220,17 +5248,19 @@ void percent_slider_profile(const DeviceUiLimits& limits) {
     vertical_pointer(device, input, widgets[1].slider, 100, true);
     vertical_pointer(device, input, widgets[1].slider, 100, false);
     assert(actions.seeks == 2 && actions.seek_percent == 100);
-    // A repeated report still updates the physical thumb during an active
-    // drag. A later pointer sample then wins, matching the legacy callbacks.
+    // Repeated reports are retained for cancellation without moving the active thumb.
     vertical_pointer(device, input, widgets[1].slider, 75, true);
-    subscriptions.send("fan.room", "percentage", "25");
-    renderer.update_visible();
-    assert(lv_slider_get_value(widgets[1].slider) == 25);
-    subscriptions.send("fan.room", "percentage", "25");
-    renderer.update_visible();
-    assert(lv_slider_get_value(widgets[1].slider) == 25);
+    const auto held = lv_slider_get_value(widgets[1].slider);
+    assert(held != 25);
+    for (int i = 0; i < 2; ++i) {
+      subscriptions.send("fan.room", "percentage", "25");
+      renderer.update_visible();
+      assert(lv_slider_get_value(widgets[1].slider) == held);
+    }
     lv_obj_send_event(widgets[1].slider, LV_EVENT_PRESS_LOST, nullptr);
+    assert(lv_slider_get_value(widgets[1].slider) == 25);
     vertical_pointer(device, input, widgets[1].slider, 75, false);
+    assert(std::string_view(lv_label_get_text(widgets[1].value)) == "25%");
     assert(actions.seeks == 2);
     vertical_pointer(device, input, widgets[1].slider, 100, true);
     vertical_pointer(device, input, widgets[1].slider, 100, false);
@@ -5818,12 +5848,13 @@ void media_control_profile(const DeviceUiLimits& limits) {
     const auto child = fixture.store.card(0)->target;
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
     lv_obj_send_event(widgets[5].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == 5);
     assert(renderer.open_page(child));
     renderer.update_visible();
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
     lv_obj_send_event(widgets[5].button, LV_EVENT_CLICKED, nullptr);
     assert(renderer.active_page()==child);assert(!port.preview_group(group_binding,true));
-    assert(actions.commands == 3 && !port.preview_volume(origin, 30));
+    assert(actions.commands == 5 && !port.preview_volume(origin, 30));
     assert(lv_obj_get_style_align(widgets[1].sensor_container, LV_PART_MAIN) == LV_ALIGN_CENTER &&
            lv_obj_get_style_x(widgets[1].sensor_container, LV_PART_MAIN) == 3);
     assert(renderer.back());
@@ -5845,6 +5876,7 @@ void media_control_profile(const DeviceUiLimits& limits) {
     for (size_t slot : {1u, 5u}) {
       const auto commands = actions.commands;
       lv_obj_send_event(widgets[slot].button, LV_EVENT_PRESSED, nullptr);
+      assert(actions.commands == commands + 1);
       ++subscriptions.generation;
       media.loop();
       state.invalidate_disconnected_state();
@@ -5856,12 +5888,13 @@ void media_control_profile(const DeviceUiLimits& limits) {
       assert(slot == 1 ? port.preview_volume(renderer.binding(slot), 30)
                        : port.preview_group(renderer.binding(slot), true));
       lv_obj_send_event(widgets[slot].button, LV_EVENT_CLICKED, nullptr);
-      assert(actions.commands == commands);
+      assert(actions.commands == commands + 1);
     }
     // A durable replacement revokes the old card and any pending panel preview.
     const auto retired = renderer.binding(1);
     assert(port.preview_volume(retired, 30));
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    const auto before_replacement = actions.commands;
     Fixture ordinary(limits);
     PageStore replacement;
     assert(PageStore::stage_v1(ordinary.document.data(), ordinary.size, limits, 12, ordinary.arena.data(),
@@ -5872,7 +5905,7 @@ void media_control_profile(const DeviceUiLimits& limits) {
     state.activate_prepared(replacement);
     assert(!port.preview_volume(retired, 40));
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
-    assert(actions.commands == 3);
+    assert(actions.commands == before_replacement);
     renderer.update_visible();
     lv_obj_update_layout(page);
     renderer.retire_active();
@@ -6201,10 +6234,11 @@ void image_tile_profile(const DeviceUiLimits& limits) {
     click(widgets[1].button);
     assert(actions.commands == 1);
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == 2);
     ++subscriptions.generation;
     renderer.update_visible();
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
-    assert(actions.commands == 1);
+    assert(actions.commands == 2);
     subscriptions.send("camera.front", "access_token", "new-token");
     subscriptions.send("camera.other", "access_token", "new-token");
     images.loop();
@@ -6217,10 +6251,11 @@ void image_tile_profile(const DeviceUiLimits& limits) {
     const auto child = document.store.card(0)->target;
     assert(child != NO_PAGE);
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == 3);
     assert(renderer.open_page(child));
     renderer.update_visible();
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
-    assert(actions.commands == 1);
+    assert(actions.commands == 3);
     assert(tiles.find(renderer.binding(1)) < Images);
     assert(renderer.back());
     renderer.update_visible();
@@ -6228,7 +6263,7 @@ void image_tile_profile(const DeviceUiLimits& limits) {
     // An image folder remains navigable even on profiles with no free thumbnail slot.
     lv_obj_send_event(widgets[3].button, LV_EVENT_PRESSED, nullptr);
     renderer.update_visible();
-    assert(renderer.binding(0).page == document.store.card(3)->target && actions.commands == 1);
+    assert(renderer.binding(0).page == document.store.card(3)->target && actions.commands == 3);
     assert(renderer.back());
     renderer.update_visible();
     lv_obj_update_layout(page);
@@ -6761,10 +6796,10 @@ void now_playing_profile(const DeviceUiLimits& limits) {
     assert(lv_obj_has_flag(widgets[1].label, LV_OBJ_FLAG_HIDDEN));
     const auto child = fixture.store.card(0)->target;
     lv_obj_send_event(widgets[2].button, LV_EVENT_PRESSED, nullptr);
-    assert(renderer.open_page(child));
+    assert(actions.commands == 2 && renderer.open_page(child));
     renderer.update_visible();
     lv_obj_send_event(widgets[2].button, LV_EVENT_CLICKED, nullptr);
-    assert(actions.commands == 1);
+    assert(actions.commands == 2);
     assert(std::strcmp(lv_label_get_text(widgets[1].label), "Child") == 0 &&
            !lv_obj_has_flag(widgets[1].label, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_get_style_text_font(widgets[1].icon, LV_PART_MAIN) == &icon_font &&
@@ -6920,16 +6955,19 @@ template<size_t Slots>void forecast_profile(const DeviceUiLimits &limits) {
     const auto child=fixture.store.card(0)->target;assert(renderer.open_page(child));renderer.update_visible();lv_obj_update_layout(page);assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);
     const auto cpp=cpp_allocations,reservations=arena.allocations,descriptors=cache.memory().descriptor_adds,retained=lv_live_bytes,resolves=actions.icon_resolves,starts=requests.starts;
     for(size_t n=0;n<1000;++n){assert(renderer.open_page(child));renderer.update_visible();lv_obj_update_layout(page);assert(renderer.back());renderer.update_visible();lv_obj_update_layout(page);assert(cpp_allocations==cpp&&arena.allocations==reservations&&cache.memory().descriptor_adds==descriptors&&lv_live_bytes==retained&&actions.icon_resolves==resolves&&requests.starts==starts);}
+    const auto before_cached_open = actions.commands;
     lv_obj_send_event(widgets[1].button, LV_EVENT_PRESSED, nullptr);
+    assert(actions.commands == before_cached_open + 1);
     requests.online = false;
     ++requests.connection;
     ++subscriptions.generation;
     state.invalidate_disconnected_state();
     forecasts.loop();
     renderer.update_visible();
-    const auto before_cached_open = actions.commands;
     lv_obj_send_event(widgets[1].button, LV_EVENT_CLICKED, nullptr);
     assert(actions.commands == before_cached_open + 1);
+    click(widgets[1].button);
+    assert(actions.commands == before_cached_open + 2);
     PageForecastSnapshot cached;
     assert(forecasts.snapshot({11, 1}, "weather.home", cached) && cached.stale);
     assert(std::strcmp(lv_label_get_text(widgets[1].label), "") == 0);
@@ -7354,7 +7392,11 @@ void confirmation_profile(const DeviceUiLimits& limits) {
     lv_refr_now(lv_display_get_default());
     const auto tap = [&](size_t slot) {
       const auto cpp = cpp_allocations, reservations = arena.allocations;
-      click(widgets[slot].button);
+      const auto confirmations = actions.confirmations, toggles = actions.toggles;
+      lv_obj_send_event(widgets[slot].button, LV_EVENT_PRESSED, nullptr);
+      assert(actions.confirmations == confirmations && actions.toggles == toggles);
+      lv_obj_send_event(widgets[slot].button, LV_EVENT_RELEASED, nullptr);
+      lv_obj_send_event(widgets[slot].button, LV_EVENT_CLICKED, nullptr);
       // LVGL allocates transient style-state/animation work for native input.
       // Admission allocates no C++/arena storage; settled view retention is
       // checked across the complete navigation cycle below.
@@ -7533,12 +7575,15 @@ void input_epoch_profile(const DeviceUiLimits& limits) {
     lv_refr_now(lv_display_get_default());
     for (size_t slot : {1u, 2u}) {
       const auto toggles = actions.toggles, commands = actions.commands;
+      // Switches submit on press. Scripts still need a click on the same connection.
+      const auto expected = toggles + (slot == 1 ? 1u : 0u);
       lv_obj_send_event(widgets[slot].button, LV_EVENT_PRESSED, nullptr);
+      assert(actions.toggles == expected && actions.commands == commands);
       reconnect();
       lv_obj_send_event(widgets[slot].button, LV_EVENT_CLICKED, nullptr);
-      assert(actions.toggles == toggles && actions.commands == commands);
+      assert(actions.toggles == expected && actions.commands == commands);
       click(widgets[slot].button);
-      assert(actions.toggles + actions.commands == toggles + commands + 1);
+      assert(actions.toggles + actions.commands == expected + commands + 1);
     }
     for (size_t slot : {3u, 4u, 5u}) {
       const auto commands = actions.commands;
@@ -7558,11 +7603,13 @@ void input_epoch_profile(const DeviceUiLimits& limits) {
     for (size_t slot = 1; slot <= 5; ++slot) {
       const auto commands = actions.commands, climates = actions.climates;
       lv_obj_send_event(widgets[slot].button, LV_EVENT_PRESSED, nullptr);
+      // Fan direction and the modal openers act on contact and do not repeat.
+      assert(actions.commands + actions.climates == commands + climates + 1);
       reconnect();
       lv_obj_send_event(widgets[slot].button, LV_EVENT_CLICKED, nullptr);
-      assert(actions.commands == commands && actions.climates == climates);
-      click(widgets[slot].button);
       assert(actions.commands + actions.climates == commands + climates + 1);
+      click(widgets[slot].button);
+      assert(actions.commands + actions.climates == commands + climates + 2);
     }
     assert(renderer.back());
     renderer.update_visible();
@@ -7577,7 +7624,7 @@ void input_epoch_profile(const DeviceUiLimits& limits) {
       lv_obj_send_event(widgets[2].button, LV_EVENT_PRESSED, nullptr);
       reconnect();
       lv_obj_send_event(widgets[2].button, LV_EVENT_CLICKED, nullptr);
-      assert(actions.commands == commands && actions.toggles == toggles);
+      assert(actions.commands == commands && actions.toggles == toggles + 1);
       assert(renderer.open_page(child));
       renderer.update_visible();
       lv_obj_update_layout(page);
@@ -7780,7 +7827,7 @@ void on_pattern_profile(const DeviceUiLimits& limits) {
   const char* cards[] = {
       "switch.pattern;Pattern;Auto;Auto;;;;;on_pattern=stripes",
       ";Pages;Auto;Auto;;;subpage;;",
-      "switch.plain;Plain;Auto;Auto;;;;;",
+      "switch.matching;Matching;Auto;Auto;;;;;card_off_color=64AD54",
       "switch.dark;Dark;Auto;Auto;;;;;card_active_color=custom,card_on_color=336699,on_pattern=stripes",
       "switch.pale;Pale;Auto;Auto;;;;;card_active_color=custom,card_on_color=EEDDCC,on_pattern=stripes",
       "switch.invalid;Plain;Auto;Auto;;;;;on_pattern=invalid"};
@@ -7828,7 +7875,7 @@ void on_pattern_profile(const DeviceUiLimits& limits) {
     assert(renderer.prepare(store) && state.prepare(store));
     renderer.activate_prepared(store);
     state.activate_prepared(store);
-    for (const auto* entity : {"switch.pattern", "switch.plain", "switch.dark", "switch.pale", "switch.invalid"})
+    for (const auto* entity : {"switch.pattern", "switch.matching", "switch.dark", "switch.pale", "switch.invalid"})
       subscriptions.send(entity, "", "on");
     const auto verify = [&](size_t slot, bool pattern, uint32_t color) {
       auto* button = widgets[slot].button;
@@ -7842,11 +7889,25 @@ void on_pattern_profile(const DeviceUiLimits& limits) {
         lv_obj_clear_state(button, LV_STATE_PRESSED);
       }
     };
+    const auto verify_matching = [&](bool checked) {
+      auto* button = widgets[2].button;
+      const auto color = [&](uint32_t rgb) {
+        return lv_color_hex(correct_display_color(rgb, theme.red_percent, theme.green_percent, theme.blue_percent));
+      };
+      const auto resting = color(checked ? active_card_color(0x64AD54) : 0x64AD54);
+      assert(lv_obj_has_state(button, LV_STATE_CHECKED) == checked);
+      assert(lv_color_eq(lv_obj_get_style_bg_color(button, LV_PART_MAIN), resting));
+      lv_obj_add_state(button, LV_STATE_PRESSED);
+      assert(lv_color_eq(lv_obj_get_style_bg_color(button, LV_PART_MAIN), color(0x4B823F)));
+      lv_obj_clear_state(button, LV_STATE_PRESSED);
+      assert(lv_color_eq(lv_obj_get_style_bg_color(button, LV_PART_MAIN), resting));
+    };
     const auto home = [&] {
       renderer.update_visible();
       lv_obj_update_layout(page);
       verify(0, true, theme.active);
       verify(2, false, theme.active);
+      verify_matching(true);
       verify(3, true, correct_display_color(0x336699, 80, 90, 70));
       verify(4, true, correct_display_color(0xEEDDCC, 80, 90, 70));
       verify(5, false, theme.active);
@@ -7863,6 +7924,10 @@ void on_pattern_profile(const DeviceUiLimits& limits) {
       home();
     };
     home();
+    subscriptions.send("switch.matching", "", "off");
+    renderer.update_visible();
+    verify_matching(false);
+    subscriptions.send("switch.matching", "", "on");
     cycle();
     const auto cpp = cpp_allocations, metadata = arena.allocations, retained = arena.live,
                widget_bytes = lv_live_bytes, registrations = subscriptions.bindings.size();

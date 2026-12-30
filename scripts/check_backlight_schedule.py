@@ -13,7 +13,7 @@ SOURCE = ROOT / "common" / "addon" / "backlight_schedule.yaml"
 FADE_SOURCE = ROOT / "common" / "addon" / "backlight.yaml"
 
 
-def check_theme_entity_wiring(source: str) -> None:
+def check_entity_wiring(source: str) -> None:
     """Keep HA and web writes on the same restored ESPHome entities."""
     class Loader(yaml.SafeLoader):
         pass
@@ -23,6 +23,10 @@ def check_theme_entity_wiring(source: str) -> None:
 
     def entity(section: str, entity_id: str) -> dict:
         return next(item for item in package[section] if item.get("id") == entity_id)
+
+    wake = entity("number", "schedule_wake_brightness")
+    assert (wake["min_value"], wake["max_value"], wake["step"]) == (1, 100, 1)
+    assert wake["initial_value"] == 10 and wake["restore_value"] is True
 
     for entity_id in ("screen_theme_mode", "screen_theme_auto_method"):
         item = entity("select", entity_id)
@@ -102,6 +106,8 @@ def check_recovery(source: str) -> None:
     # Exercise the actual YAML write/skip logic with the real display controller
     # and fade sampler, while replacing ESPHome's light with a host test double.
     script = source.index("  - id: backlight_apply_brightness")
+    wake_start = source.index("pct = id(schedule_wake_brightness).state;", script)
+    wake_end = source.index("} else if", wake_start)
     start = source.index("          float target = pct / 100.0f;", script)
     end = source.index("\n\n", start)
     fade_source = FADE_SOURCE.read_text(encoding="utf-8")
@@ -110,23 +116,30 @@ def check_recovery(source: str) -> None:
     fade_end = fade_source.index("      - while:", fade_start)
     with tempfile.TemporaryDirectory(prefix="backlight-recovery-") as directory:
         output = Path(directory)
+        (output / "backlight_wake_brightness.inc").write_text(
+            source[wake_start:wake_end], encoding="utf-8"
+        )
         (output / "backlight_force_off.inc").write_text(
             force_off_adapter(fade_source), encoding="utf-8"
         )
         (output / "backlight_brightness_adapter.inc").write_text(
-            textwrap.dedent(source[start:end]), encoding="utf-8"
+            textwrap.dedent(source[start:end]).replace(
+                "->write_state(id(display_backlight))", "->write_state(&id(display_backlight))"
+            ), encoding="utf-8"
         )
         (output / "backlight_fade_start.inc").write_text(
             textwrap.dedent(fade_source[fade_start:fade_end]), encoding="utf-8"
         )
         binary = output / "backlight_recovery_test"
-        subprocess.run([
+        command = [
             "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
             "-I", str(ROOT / "components" / "espcontrol"), "-I", str(output),
             str(ROOT / "tests" / "firmware" / "backlight_recovery_test.cpp"),
             "-o", str(binary),
-        ], check=True)
-        subprocess.run([str(binary)], check=True)
+        ]
+        for flags in ([], ["-DESPCONTROL_UI_PROFILE_GUITION_ESP32_S3_4848S040"], ["-DUSE_ESP32_VARIANT_ESP32P4"]):
+            subprocess.run(command + flags, check=True)
+            subprocess.run([str(binary)], check=True)
     print("backlight interrupted-fade recovery and reported off state: ok")
 
 
@@ -150,12 +163,30 @@ def check_clock_switches_without_fade() -> None:
     reveal_overlay = clock_view.index(
         "espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(id(clock_screensaver), false);"
     )
+    cover_dashboard = clock_view.index("clock_screen_cover().cover(id(main_page)->obj);")
     refresh_overlay = clock_view.index("lv_refr_now(nullptr);", reveal_overlay)
+    assert reveal_overlay < cover_dashboard < refresh_overlay, (
+        "the S3 must skip drawing the dashboard behind the opaque clock"
+    )
+    hide_view = source[end:source.index("  - id: clock_overlay_hide", end)]
+    assert hide_view.index("lvgl.widget.hide: clock_screensaver") < hide_view.index(
+        "clock_screen_cover().restore();"
+    ), "all clock exits must restore the covered dashboard"
     direct_brightness = clock_view.index(
         "espcontrol::apply_backlight_fade_level(", refresh_overlay
     )
-    assert reveal_overlay < refresh_overlay < direct_brightness, (
-        "clock overlay must be rendered before its brightness is applied"
+    start_partial = clock_view.index("id(my_display).prepare_clock_frame()")
+    redraw_content = clock_view.index("clock_screen_cover().invalidate_content(id(clock_screensaver))")
+    yield_to_loop = clock_view.index("delay: 0ms", redraw_content)
+    guard = clock_view.index("transition_is_current(", yield_to_loop)
+    assert cover_dashboard < start_partial < redraw_content < yield_to_loop < guard < refresh_overlay
+    assert hide_view.index("id(my_display).cancel_clock_frame();") < hide_view.index(
+        "clock_screen_cover().restore();"
+    )
+    scanout = clock_view.index("id(my_display).frame_ready()", refresh_overlay)
+    recheck = clock_view.index("transition_is_current(", scanout)
+    assert refresh_overlay < scanout < recheck < direct_brightness, (
+        "wait for the clock frame and recheck ownership before changing brightness"
     )
     print("clock screensaver direct transition: ok")
 
@@ -190,7 +221,7 @@ def main() -> None:
     )
 
     print("backlight schedule startup guard: ok")
-    check_theme_entity_wiring(text)
+    check_entity_wiring(text)
     check_recovery(text)
     check_clock_switches_without_fade()
 

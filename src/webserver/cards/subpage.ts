@@ -1,3 +1,5 @@
+import { renderRobotBatterySensor } from "../application/config_robot_card_options";
+import { isWeatherRadarCard } from "../application/config_image_options";
 import { state } from "../state/app_instance";
 import { setConfigOptionValue } from "../model/config_primitives";
 import { escHtml, iconSlug } from "../application/ui_primitives";
@@ -9,12 +11,15 @@ import type { ControlsFieldsFeature } from "../application/controls_fields";
 import { SUBPAGE_KIND_OPTION } from "../application/config_option_core";
 import {
     applySubpagePresetConfig,
+    CLIMATE_SUBPAGE_LABELS,
+    CLIMATE_SUBPAGE_NUMBERS,
+    subpageClimateDisplayMode,
     normalizeSubpageKind,
     normalizeSubpageOptions,
     subpageKind,
     subpageKindOptions,
+    subpageHasOnIcon,
     subpagePresetDefaults,
-    subpageSensorPrecision,
 } from "../application/config_subpage_options";
 export function registerSubpageCardTypes(
     registry: CardRegistry,
@@ -114,7 +119,9 @@ export function registerSubpageCardTypes(
             label: "Large State Numbers",
             idSuffix: "large-state-numbers",
             supported: function (this: any, b?: any) {
-                return subpageStateDisplayMode(b) === "numeric";
+                return subpageKind(b) === "climate"
+                    ? subpageClimateDisplayMode(b.options, "number_display") !== "icon"
+                    : subpageStateDisplayMode(b) === "numeric";
             },
         },
         preview: {
@@ -145,7 +152,6 @@ export function registerSubpageCardTypes(
                         var nextKind: any = normalizeSubpageKind(this.value);
                         button.options = setConfigOptionValue(button.options, SUBPAGE_KIND_OPTION, nextKind);
                         applySubpagePresetConfig(button, true);
-                        button.options = normalizeSubpageOptions(button.options, button.sensor, button.precision);
                         cardHelpers.saveField("options", button.options);
                         cardHelpers.saveField("entity", button.entity || "");
                         cardHelpers.saveField("label", button.label || "");
@@ -158,45 +164,10 @@ export function registerSubpageCardTypes(
                     },
                 }),
             });
-            if (kind === "sensor") {
-                const isNumeric = () => subpageSensorPrecision(b.sensor, b.precision) !== "text";
-                helpers.renderCardTextField(panel, b, helpers, SUBPAGE_CARD_METADATA.labelField);
-                const sensorField = helpers.renderCardEntityField(panel, b, helpers, {
-                    entity: {
-                        ...SUBPAGE_CARD_METADATA.sensorEntity,
-                        bindName: "sensor",
-                        requiredMessage: "Add a sensor entity before saving.",
-                    },
-                });
-                const valueDisplay = helpers.renderCardSegmentControl(panel, b, helpers, {
-                    label: "Value Display",
-                    options: [["numeric", "Numeric"], ["text", "Text"]],
-                    value: () => isNumeric() ? "numeric" : "text",
-                    onSelect: (_button: any, _helpers: any, value: string) => {
-                        // An empty precision lets the entity decide the default mode.
-                        const numericPrecision = isNumeric() ? (b.precision || "0") : "0";
-                        b.precision = value === "text" ? "text" : numericPrecision;
-                        precisionSelect.value = numericPrecision;
-                        helpers.saveField("precision", b.precision);
-                        syncValueDisplay();
-                    },
-                });
-                const numericSection = condField();
-                const { precisionSelect } = renderNumericFields(numericSection, b, helpers, isNumeric, "0");
-                const textSection = condField();
-                helpers.renderCardIconPicker(textSection, b, helpers, SUBPAGE_CARD_METADATA.icon);
-                panel.appendChild(numericSection);
-                panel.appendChild(textSection);
-                function syncValueDisplay() {
-                    const numeric = isNumeric();
-                    valueDisplay.buttons.numeric.classList.toggle("active", numeric);
-                    valueDisplay.buttons.text.classList.toggle("active", !numeric);
-                    numericSection.classList.toggle("sp-visible", numeric);
-                    textSection.classList.toggle("sp-visible", !numeric);
-                }
-                sensorField.input.addEventListener("input", syncValueDisplay);
-                sensorField.input.addEventListener("change", syncValueDisplay);
-                syncValueDisplay();
+            if (kind === "sensor" || kind === "weather" || kind === "image") {
+                registry.definitions[kind]?.renderSettings?.(panel, b, slot, helpers, true);
+                if (kind === "weather" && !isWeatherRadarCard(b))
+                    helpers.renderCardTextField(panel, b, helpers, SUBPAGE_CARD_METADATA.labelField);
                 appendEditSubpageButton(panel, slot);
                 return;
             }
@@ -206,6 +177,39 @@ export function registerSubpageCardTypes(
                 helpers.renderCardEntityField(panel, b, helpers, {
                     entity: SUBPAGE_CARD_METADATA.presetEntity,
                 });
+                if (subpageHasOnIcon(kind))
+                    helpers.renderCardIconPicker(panel, b, helpers, SUBPAGE_CARD_METADATA.iconOn);
+                if (kind === "vacuum" || kind === "lawn_mower")
+                    renderRobotBatterySensor(panel, b, helpers);
+                if (kind === "climate") {
+                    helpers.renderCardSegmentControl(panel, b, helpers, {
+                        label: "Icon & Temperatures",
+                        options: CLIMATE_SUBPAGE_NUMBERS,
+                        value: () => subpageClimateDisplayMode(b.options, "number_display"),
+                        onSelect: (_button: any, _helpers: any, value: string) => {
+                            b.options = setConfigOptionValue(b.options, "number_display", value);
+                            b.options = normalizeSubpageOptions(b.options, b.sensor, b.precision);
+                            helpers.saveField("options", b.options);
+                            renderButtonSettings();
+                        },
+                    });
+                    const label = helpers.selectField("Label Display", helpers.idPrefix + "climate-label-display",
+                        CLIMATE_SUBPAGE_LABELS, subpageClimateDisplayMode(b.options, "label_display"),
+                        function (this: HTMLSelectElement) {
+                            b.options = setConfigOptionValue(b.options, "label_display", this.value);
+                            b.options = normalizeSubpageOptions(b.options, b.sensor, b.precision);
+                            helpers.saveField("options", b.options);
+                        });
+                    panel.appendChild(label.field);
+                    const precision = helpers.selectField("Temperature Settings", helpers.idPrefix + "climate-precision",
+                        [["", "10"], ["1", "10.2"]], b.precision, function (this: HTMLSelectElement) {
+                            b.precision = this.value;
+                            helpers.saveField("precision", b.precision);
+                        });
+                    panel.appendChild(precision.field);
+                    if (subpageClimateDisplayMode(b.options, "number_display") !== "icon")
+                        helpers.renderCardLargeNumbersToggle(panel, b, helpers, registry.definitions.climate?.cardMetadata);
+                }
                 if (kind === "cover") {
                     helpers.renderCardSegmentControl(panel, b, helpers, {
                         label: "Value Display",
@@ -253,7 +257,7 @@ export function registerSubpageCardTypes(
                 return showState && (mode === "numeric" || mode === "text");
             });
             function saveSensorEntity(this: any) {
-                sensorEntity = sensorInp.value;
+                sensorEntity = helpers.entityValue(sensorInp);
                 if (showState && mode !== "icon") {
                     b.sensor = sensorEntity;
                     helpers.saveField("sensor", b.sensor);
@@ -269,7 +273,7 @@ export function registerSubpageCardTypes(
                 }
             });
             function saveIconStateEntity(this: any) {
-                iconStateEntity = iconEntityInp.value;
+                iconStateEntity = helpers.entityValue(iconEntityInp);
                 if (showState && mode === "icon") {
                     b.entity = iconStateEntity;
                     helpers.saveField("entity", b.entity);
@@ -367,7 +371,19 @@ export function registerSubpageCardTypes(
             appendEditSubpageButton(panel, slot);
         },
         renderPreview: function (this: any, b?: any, helpers?: any) {
-            var defaults: any = subpagePresetDefaults(subpageKind(b));
+            const kind = subpageKind(b);
+            if (kind === "sensor" || kind === "climate" || kind === "weather" || kind === "image") {
+                const display = { ...b, type: isWeatherRadarCard(b) ? "image" : kind };
+                if (kind === "climate") {
+                    for (const field of ["number_display", "label_display"] as const)
+                        display.options = setConfigOptionValue(display.options, field, subpageClimateDisplayMode(b.options, field));
+                }
+                const preview: any = registry.definitions[display.type]?.renderPreview?.(display, helpers);
+                if (preview) return { ...preview, labelHtml:
+                    '<span class="sp-btn-label-row">' + preview.labelHtml +
+                    '<span class="sp-subpage-badge mdi mdi-chevron-right"></span></span>' };
+            }
+            var defaults: any = subpagePresetDefaults(kind);
             var label: any = b.label || (defaults && defaults.label) || b.entity || "Configure";
             var mode: any = subpageStateDisplayMode(b);
             if (mode === "icon") {

@@ -1,5 +1,6 @@
 import { additionalSupportingMode, additionalSupportingModes, renderAdditionalSupportingInformation, withSupportingMode } from "./card_supporting_information";
 import { state } from "../state/app_instance";
+import { subpageKind } from "./config_subpage_options";
 import { actionCardSupportsConditionalColours } from "./config_action_contract";
 import * as EspControlModel from "../model";
 import { configOptionValue, setConfigOptionValue, setCardColor, cardActiveColorMode, cardActiveColor, setCardActiveColor, withoutCardColorOptions } from "../model/config_primitives";
@@ -14,17 +15,18 @@ import { createSensorColorRulesEditor, createSensorColorTest } from "../componen
 import { defaultCardBackgroundColor } from "../state/preview_theme";
 import { applySpans, CARD_SIZE_SINGLE, clearSpans } from "../model/grid";
 import { createTypePickerOption, escHtml, iconSlug, mdiIcon, textSpan } from "./ui_primitives";
+import type { CardPickerOption } from "../features/preview";
 import type { CardEditorDraftController } from "../features/card_editor_draft_controller";
 import type { CardEditorValidationController } from "../features/card_editor_validation_controller";
 import type { CardEditorSaveController } from "../features/card_editor_save_controller";
 import type { ConfigPersistenceFeature } from "./config_post_api";
 import type { CardRegistry } from "./card_registry";
-import type { ConfigImageOptionsFeature } from "./config_image_options";
+import { isWeatherRadarCard, type ConfigImageOptionsFeature } from "./config_image_options";
 import type { ConfigConfirmationOptionsFeature } from "./config_confirmation_options";
 import type { ConfigCodecFeature } from "./config_codec";
 import type { ApplicationLayoutState } from "./application_context";
 import type { UiRuntimeState } from "./state";
-import type { EntityStateFeature } from "./entity_state";
+import type { EntityPickerOptions, EntityStateFeature } from "./entity_state";
 import type { ControlsShellFeature } from "./controls_shell";
 import type { ApplicationApiFeature } from "./api";
 import type { GridFeature } from "./grid";
@@ -190,7 +192,7 @@ export function createButtonSettingsFeature(
         container.innerHTML = "";
         var settingsModal: any = els.settingsOverlay ? els.settingsOverlay.querySelector(".sp-settings-modal") : null;
         if (settingsModal)
-            settingsModal.classList.remove("sp-card-type-picker-open");
+            settingsModal.classList.remove("sp-card-chooser-open");
         var c: any = ctx();
         if (isConfigLocked()) {
             hideSettingsOverlay();
@@ -243,9 +245,10 @@ export function createButtonSettingsFeature(
         let syncSupportingInformation: (() => void) | undefined;
         let syncConditionalPrecision: (() => void) | undefined;
         const supportingType = b.type;
+        const supportingPreset = subpageKind(b);
         let addedInformation = additionalSupportingMode(b);
         function retainSupportingInformation() {
-            if (b.type === supportingType && addedInformation)
+            if (b.type === supportingType && addedInformation && (b.type !== "subpage" || subpageKind(b) === supportingPreset))
                 b.options = withSupportingMode(b.options || "", additionalSupportingModes(b), addedInformation);
         }
         function markDraftDirty(this: any) {
@@ -303,7 +306,8 @@ export function createButtonSettingsFeature(
                 hasValue: hasValue,
             });
             function fieldHasValue(this: any) {
-                return hasValue ? hasValue(input.value) : Boolean(String(input.value || "").trim());
+                const value = entityValue(input);
+                return hasValue ? hasValue(value) : Boolean(value.trim());
             }
             function maybeClearError(this: any) {
                 if (!isActive || isActive()) {
@@ -344,16 +348,16 @@ export function createButtonSettingsFeature(
         }
         function validateSettingsDraft(this: any) {
             var validation: any = cardEditorValidationController.validateRequiredFields(requiredFields.map(function (this: any, rule?: any) {
-                var value: any = String(rule.input.value || "").trim();
+                const value = entityValue(rule.input);
                 return {
-                    value: rule.input.value,
+                    value,
                     active: !rule.isActive || rule.isActive(),
-                    present: rule.allowEmpty && !value
+                    present: rule.allowEmpty && !value.trim()
                         ? true
                         : rule.hasValue
-                            ? Boolean(rule.hasValue(rule.input.value))
+                            ? Boolean(rule.hasValue(value))
                             : rule.isValid
-                                ? Boolean(value && rule.isValid(value))
+                                ? Boolean(value.trim() && rule.isValid(value))
                                 : undefined,
                 };
             }));
@@ -364,12 +368,12 @@ export function createButtonSettingsFeature(
                     clearFieldError(rule.input);
                     continue;
                 }
-                var value: any = String(rule.input.value || "").trim();
-                if (!value && rule.allowEmpty)
+                const value = entityValue(rule.input);
+                if (!value.trim() && rule.allowEmpty)
                     continue;
                 var isPresent: any = rule.hasValue
-                    ? rule.hasValue(rule.input.value)
-                    : Boolean(value);
+                    ? rule.hasValue(value)
+                    : Boolean(value.trim());
                 if (isPresent && (!rule.isValid || rule.isValid(value))) {
                     clearFieldError(rule.input);
                     continue;
@@ -451,7 +455,7 @@ export function createButtonSettingsFeature(
             if (!state.settingsDraft || state.settingsDraft.key !== draftKey)
                 return Promise.resolve(false);
             var draft: any = state.settingsDraft;
-            if (draft.button.type === "subpage" && !codec.canCreateSubpage(c.isSub ? state.editingSubpage : null)) {
+            if (draft.button.type === "subpage" && liveButton?.type !== "subpage" && !codec.canCreateSubpage(c.isSub ? state.editingSubpage : null)) {
                 showBanner("Subpages are not available at this level on this firmware.", "error");
                 return Promise.resolve(false);
             }
@@ -520,9 +524,10 @@ export function createButtonSettingsFeature(
         }
         function bindField(this: any, input?: any, field?: any, rerender?: any) {
             function syncValue(this: any) {
-                if (b[field] === input.value)
+                const value = entityValue(input);
+                if (b[field] === value)
                     return;
-                b[field] = input.value;
+                b[field] = value;
                 markDraftDirty();
                 if (field === "sensor") syncSupportingInformation?.();
                 if (rerender)
@@ -567,8 +572,8 @@ export function createButtonSettingsFeature(
             iconPicker.init(picker, currentVal, onSelect);
             return icf;
         }
-        function entityField(this: any, labelText?: any, inputId?: any, value?: any, placeholder?: any, domains?: any, bindName?: any, rerender?: any, requiredMessage?: any) {
-            var input: any = entityInput(inputId, value, placeholder, domains);
+        function entityField(this: any, labelText?: any, inputId?: any, value?: any, placeholder?: any, domains?: any, bindName?: any, rerender?: any, requiredMessage?: any, picker?: EntityPickerOptions) {
+            var input: any = entityInput(inputId, value, placeholder, domains, picker);
             var field: any = fieldWithControl(labelText, inputId, input);
             if (bindName)
                 bindField(input, bindName, rerender);
@@ -652,27 +657,22 @@ export function createButtonSettingsFeature(
             renderButtonSettings();
             if (settingsModal) settingsModal.scrollTop = 0;
         }
-        function renderCardTypeGrid(this: any, options?: any) {
-            var field: any = document.createElement("div");
-            field.className = "sp-field sp-card-type-picker-field";
-            var grid: any = document.createElement("div");
-            grid.className = "sp-card-type-grid";
-            grid.id = "sp-card-type-picker";
-            grid.setAttribute("role", "group");
-            grid.setAttribute("aria-label", "Card type");
-            (options || []).forEach(function (this: any, o?: any) {
-                const item = createTypePickerOption(o);
-                item.dataset.cardType = o.key;
-                item.setAttribute("aria-label", o.label + " card type");
-                item.addEventListener("click", function (this: any) {
-                    if (item.disabled)
-                        return;
-                    selectCardType(o.key);
+        function renderCardTypeList(options: CardPickerOption[]) {
+            const list = document.createElement("div");
+            list.className = "sp-card-type-list";
+            list.id = "sp-card-type-picker";
+            list.setAttribute("role", "group");
+            list.setAttribute("aria-label", "Card type");
+            for (const { key, label, icon, disabled } of options) {
+                const item = createTypePickerOption({ label, icon, disabled });
+                item.dataset.cardType = key;
+                item.setAttribute("aria-label", label + " card type");
+                item.addEventListener("click", () => {
+                    if (!item.disabled) selectCardType(key);
                 });
-                grid.appendChild(item);
-            });
-            field.appendChild(grid);
-            return field;
+                list.appendChild(item);
+            }
+            return list;
         }
         function renderActiveDisplaySettings(this: any, panel?: any, button?: any, idPrefix?: any) {
             var hasIconOn: any = button.icon_on && button.icon_on !== "Auto";
@@ -781,7 +781,8 @@ export function createButtonSettingsFeature(
             });
         }
         var isNewDraftWithoutType: any = isNewDraft && !state.settingsDraft?.typeSelected;
-        var rawTypeDef: any = isNewDraftWithoutType ? null : (cardRegistry.definitions[b.type || ""] || cardRegistry.definitions[""]);
+        const editorType = b.type === "image" && isWeatherRadarCard(b) ? "weather" : b.type || "";
+        var rawTypeDef: any = isNewDraftWithoutType ? null : (cardRegistry.definitions[editorType] || cardRegistry.definitions[""]);
         var typeDef: any = rawTypeDef;
         {
             var selectedTypeKey: any = isNewDraftWithoutType
@@ -790,9 +791,9 @@ export function createButtonSettingsFeature(
             var typeOpts: any = buttonTypePickerOptionList(c.isSub, selectedTypeKey);
             if (isNewDraftWithoutType) {
                 if (settingsModal)
-                    settingsModal.classList.add("sp-card-type-picker-open");
+                    settingsModal.classList.add("sp-card-chooser-open");
                 title.textContent = "Choose a card";
-                panel.appendChild(renderCardTypeGrid(typeOpts));
+                panel.appendChild(renderCardTypeList(typeOpts));
                 container.appendChild(panel);
                 return;
             }
@@ -817,6 +818,7 @@ export function createButtonSettingsFeature(
             entityValue: entityValue,
             bindField: bindField,
             saveField: saveField,
+            renderDraft: preview.renderDraft,
             applyCardMetadataFields: applyCardMetadataFields,
             renderCardModeSelector: renderCardModeSelector,
             renderCardLargeNumbersToggle: renderCardLargeNumbersToggle,
@@ -906,7 +908,8 @@ export function createButtonSettingsFeature(
             });
         };
         syncSupportingInformation();
-        const sensorColours = b.type === "sensor" && b.sensor !== LOCAL_SENSOR_SOURCE;
+        const sensorColours = (b.type === "sensor" && b.sensor !== LOCAL_SENSOR_SOURCE) ||
+            (b.type === "subpage" && subpageKind(b) === "sensor");
         const actionColours = actionCardSupportsConditionalColours(b) && configPersistence.supportsActionColorRules();
         const hasConditionalColourSettings = sensorColours || actionColours;
         let colourControls: ReturnType<typeof renderColourSettings> | undefined;

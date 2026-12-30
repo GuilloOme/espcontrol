@@ -322,8 +322,10 @@ struct Harness {
   struct Encoder : PageQrEncoder {
     PageLvglQrEncoder real;
     size_t calls{0};
+    std::string_view expected_payload;
     bool encode(std::string_view text, int side, bool compact, PageQrMatrix& matrix) override {
       ++calls;
+      if (!expected_payload.empty()) assert(text == expected_payload);
       return real.encode(text, side, compact, matrix);
     }
   } encoder;
@@ -441,8 +443,8 @@ struct Harness {
   void select(size_t index) {
     auto* button = lv_obj_get_child(tab_row(), index);
     lv_obj_send_event(button, LV_EVENT_PRESSED, nullptr);
-    lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
     modal.loop();
+    lv_obj_send_event(button, LV_EVENT_RELEASED, nullptr);
   }
 };
 void click(lv_obj_t* object) {
@@ -468,10 +470,14 @@ void basic(const DeviceUiLimits& limits) {
   lv_obj_send_event(group, LV_EVENT_CLICKED, nullptr);
   h.modal.loop();
   assert(h.guest_port.sends == 0);
-  click(group);
+  lv_obj_send_event(group, LV_EVENT_PRESSED, nullptr);
   assert(h.guest_port.sends == 0);
   h.modal.loop();
   assert(h.guest_port.sends == 1 && h.guest_port.target);
+  lv_obj_send_event(group, LV_EVENT_RELEASED, nullptr);
+  lv_obj_send_event(group, LV_EVENT_CLICKED, nullptr);
+  h.modal.loop();
+  assert(h.guest_port.sends == 1);
   h.close();
   const auto cycle = [&] {
     const auto t = h.open();
@@ -566,9 +572,21 @@ void options_and_offline(const DeviceUiLimits& limits) {
     assert(h.arena.live == blocks);
   }
   {
-    Harness h(limits, "wifi_tabs=credentials", "ssid64=R3Vlc3Q,security=wpa,pass64=UGFzc3dvcmQ,hidden");
+    Harness h(limits, "wifi_tabs=credentials", "ssid64=R3Vlc3Q,security=wpa,pass64=UGFzc3dvcmQ,portal_pass64=MTIzNA,hidden");
     assert(h.open().opening);
     assert(!std::strcmp(lv_label_get_text(lv_obj_get_child(h.details(), 4)), "Password"));
+    h.close();
+  }
+  for (const auto& [option, displayed] :
+       std::array<std::pair<const char*, const char*>, 3>{{{"", "None"},
+                                                       {",portal_pass64=MTIzNA", "1234"},
+                                                       {",portal_pass64=!", "None"}}}) {
+    Harness h(limits, "wifi_tabs=qr|credentials", std::string("ssid64=R3Vlc3Q,security=open") + option);
+    h.encoder.expected_payload = "WIFI:T:nopass;S:Guest;H:false;;";
+    assert(h.open().opening);
+    assert(h.encoder.calls);
+    h.select(1);
+    assert(!std::strcmp(lv_label_get_text(lv_obj_get_child(h.details(), 4)), displayed));
     h.close();
   }
   {
@@ -794,7 +812,7 @@ void draw_and_replacement(const DeviceUiLimits& limits, lv_display_t* display) {
   h.document.memory.fill(0xDA);
   next.memory.fill(0xDE);
   const auto sends = h.guest_port.sends;
-  lv_obj_send_event(retired_group, LV_EVENT_CLICKED, nullptr);
+  lv_obj_send_event(retired_group, LV_EVENT_PRESSED, nullptr);
   assert(h.guest_port.sends == sends);
   assert(h.modal.memory().retired_contexts == 1);
   coordinator.busy = false;

@@ -57,6 +57,7 @@ function casesFromManifest() {
   const manifest = readManifest();
   const sharedFourInchSquareSlugs = new Set([
     "esp32-p4-86",
+    "esp32-p4-86-v3",
     "guition-esp32-s3-4848s040",
   ]);
   return Object.entries(manifest.devices || {}).map(([slug, device]) => {
@@ -364,6 +365,23 @@ async function installRoutes(context, slug, options = {}) {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(identity.info) });
       return;
     }
+    if (requestUrl.hostname === "espcontrol.test" && requestUrl.pathname === "/api/v1/gpio-relays") {
+      const gpio = options.gpioRelayState;
+      if (!gpio) {
+        // Panels without the opt-in package report this endpoint as unsupported.
+        if (route.request().method() === "GET")
+          options.expectedMissingReadUrls?.add(requestUrl.href);
+        await route.fulfill({ status: 404, body: "Not found" });
+        return;
+      }
+      if (route.request().method() === "POST") {
+        if (gpio.failSave) { await route.fulfill({status: 500, body: "Save failed"}); return; }
+        gpio.info = route.request().postDataJSON();
+        gpio.posts.push(gpio.info);
+      }
+      await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify(gpio.info)});
+      return;
+    }
     if (requestUrl.hostname === "espcontrol.test" && requestUrl.pathname === "/api/v1/screensaver-pin") {
       const pin = options.screensaverPinState;
       if (!pin) { await route.fulfill({ status: 404, body: "Not found" }); return; }
@@ -407,7 +425,8 @@ async function installRoutes(context, slug, options = {}) {
             action_rules: options.actionColours || undefined },
           reset: options.resetState ? { modes: ["customization", "factory"], status: "/api/v1/reset" } : undefined,
           identity: options.identityState ? { version: 1 } : undefined,
-          clock_bar: options.clockBarState ? { version: 1 } : undefined,
+          clock_bar: options.clockBarState ? { version: 1, date: options.clockBarState.dateSupported,
+            date_parts: options.clockBarState.datePartsSupported } : undefined,
           screensaver_pin: options.screensaverPinState ? { version: 1 } : undefined,
           configuration: { read: true, write: true, document_versions: nativeState.documentVersions || [1],
             preserves_inactive_records: nativeState.preservesInactiveRecords,
@@ -433,7 +452,8 @@ async function installRoutes(context, slug, options = {}) {
           api: { version: 1 },
           reset: options.resetState ? { modes: ["customization", "factory"], status: "/api/v1/reset" } : undefined,
           identity: options.identityState ? { version: 1 } : undefined,
-          clock_bar: options.clockBarState ? { version: 1 } : undefined,
+          clock_bar: options.clockBarState ? { version: 1, date: options.clockBarState.dateSupported,
+            date_parts: options.clockBarState.datePartsSupported } : undefined,
           screensaver_pin: options.screensaverPinState ? { version: 1 } : undefined,
           configuration: { read: false, write: false, document_versions: [] },
         }),
@@ -558,7 +578,7 @@ async function installRoutes(context, slug, options = {}) {
         /^\/(?:number|select|switch|sensor|text_sensor|light|button|update)\/[^/]+$/.test(requestUrl.pathname)) {
       // This SSE fixture does not expose these optional REST entities.
       // A missing entity is 404, not a successful empty JSON response.
-      options.expectedMissingEntityUrls?.add(requestUrl.href);
+      options.expectedMissingReadUrls?.add(requestUrl.href);
       await route.fulfill({ status: 404, body: "Not found" });
       return;
     }
@@ -1240,6 +1260,8 @@ async function assertConfiguratorEfficiency(browser, testCase) {
     await installRoutes(context, testCase.slug);
     const searches = [];
     const browseCursors = [];
+    let finishBrowse;
+    const browseAfterFirstPage = new Promise(resolve => { finishBrowse = resolve; });
     const lights = Array.from({ length: 91 }, (_, index) => ({
       entity_id: "light.fixture_" + index,
       name: "Fixture " + String(index).padStart(2, "0"),
@@ -1250,6 +1272,11 @@ async function assertConfiguratorEfficiency(browser, testCase) {
     const oldSearch = new Promise(resolve => { finishOldSearch = resolve; });
     await context.route("**/api/v1/ha/entities/search?*", async route => {
       const params = new URL(route.request().url()).searchParams;
+      if (params.get("field") === "panel_room") {
+        return route.fulfill({ json: {
+          protocol_version: 1, entities: [], next_cursor: null, panel_area: "Office",
+        } });
+      }
       const query = params.get("query");
       if (query === "") {
         const cursor = Number(params.get("cursor"));
@@ -1259,6 +1286,7 @@ async function assertConfiguratorEfficiency(browser, testCase) {
       }
       if (Number(params.get("request_id")) >= 100) {
         const cursor = Number(params.get("request_id")) - 100;
+        if (cursor === 25) await browseAfterFirstPage;
         const entities = lights.slice(cursor, cursor + 25);
         if (cursor === 75) entities.push(
           { entity_id: "light.hidden", name: "Hidden", hidden: true },
@@ -1293,8 +1321,8 @@ async function assertConfiguratorEfficiency(browser, testCase) {
       return route.fulfill({ json: {
         protocol_version: 1, next_cursor: null,
         entities: [
-          { entity_id: "light.desk", name: "Desk", area_name: "Office" },
-          { entity_id: "light.other", name: "Desk", area_name: "Office" },
+          { entity_id: "light.desk", name: "Desk", device_name: "Task Lamp", area_name: "Office" },
+          { entity_id: "light.other", name: "Desk", device_name: "Monitor Light", area_name: "Office" },
           { entity_id: "light.hidden", name: "Desk", hidden: true },
           { entity_id: "sensor.desk", name: "Desk" },
         ],
@@ -1356,30 +1384,68 @@ async function assertConfiguratorEfficiency(browser, testCase) {
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
+    await entity.click();
     finishOldSearch();
     const options = page.locator(".sp-entity-dropdown.sp-open .sp-entity-option");
     await options.first().waitFor();
-    assert.deepStrictEqual(searches, ["old", "desk"], "Superseded failures do not block the latest search");
-    assert.deepStrictEqual(await options.locator(".sp-entity-option-id").allTextContents(),
-      ["light.desk", "light.other"], "Duplicate names keep IDs and respect domain and visibility");
+    assert.deepStrictEqual(searches, ["old", "desk"], "The latest typed search survives a superseded failure and a caret click");
+    assert.deepStrictEqual(await options.locator(".sp-entity-option-name").allTextContents(), ["Desk", "Desk"]);
+    assert.deepStrictEqual(await options.locator(".sp-entity-option-device").allTextContents(),
+      ["Task Lamp", "Monitor Light"], "Duplicate names show their parent devices");
+    assert.deepStrictEqual(await options.allTextContents(), ["DeskTask Lamp", "DeskMonitor Light"],
+      "Rows display only the entity and device names");
+    assert.deepStrictEqual(await page.locator(".sp-entity-dropdown.sp-open .sp-entity-area").allTextContents(), ["Office"]);
+    assert.equal(await options.first().getAttribute("title"), null);
     await entity.press("Escape");
     assert.equal(await options.count(), 0);
     assert(await entity.isVisible(), "Dismissing suggestions keeps the draft open");
+    await entity.fill("dismiss");
+    await entity.press("Escape");
+    assert(await entity.isVisible(), "Escape during a pending search keeps the editor open");
+    await page.waitForTimeout(250);
+    assert.deepStrictEqual(searches, ["old", "desk"], "Escape cancels a pending lookup");
     await entity.fill("pending");
     await entity.blur();
     await page.waitForTimeout(250);
     assert.deepStrictEqual(searches, ["old", "desk"], "Blur cancels a pending lookup");
 
-    await entity.focus();
     const list = page.locator(".sp-entity-dropdown.sp-open");
-    await list.locator(".sp-entity-catalog-error").waitFor();
+    const offline = page.waitForResponse(response => response.status() === 503 &&
+      new URL(response.url()).searchParams.get("query") === "");
+    await entity.focus();
+    assert.equal(await list.count(), 0, "No remembered list while checking availability");
+    await offline;
+    await list.getByText(
+      "EspControl Companion suggests related entities.",
+      { exact: true },
+    ).waitFor();
+    const setup = list.getByRole("button", { name: "Install", exact: true });
     assert.equal(await entity.inputValue(), "pending", "Browsing preserves the field value");
-    assert(await options.count() > 0, "Remembered choices remain when the integration is offline");
-    await list.getByText("Retry search", { exact: true }).click();
-    const moreResults = list.getByRole("button", { name: "More results", exact: true });
-    await moreResults.waitFor();
-    assert.deepStrictEqual(browseCursors, [0, 0], "Retry loads the first page only");
-    assert.equal(await options.count(), 25);
+    assert.equal(await options.count(), 0, "Offline entry has no remembered suggestions");
+    assert.equal(await list.getByRole("button").count(), 1);
+    assert.equal(await entity.getAttribute("aria-expanded"), "false");
+    await setup.evaluate(button => {
+      const open = window.open;
+      window.open = (...args) => {
+        window.open = open;
+        button.dataset.destination = JSON.stringify(args);
+        return null;
+      };
+    });
+    await setup.click();
+    assert.deepStrictEqual(JSON.parse(await setup.getAttribute("data-destination")),
+      ["https://github.com/jtenniswood/espcontrol-assistant", "_blank", "noopener,noreferrer"]);
+    await entity.press("Tab");
+    assert(await setup.evaluate(button => document.activeElement === button), "Setup is keyboard accessible");
+    await setup.press("Shift+Tab");
+    await entity.fill("light.manual");
+    await entity.blur();
+    assert.equal(await entity.inputValue(), "light.manual");
+    await entity.focus();
+    await options.nth(24).waitFor();
+    assert.equal(await list.locator("select").count(), 0, "The picker has no room filter");
+    assert.equal(await list.getByRole("button", { name: "More results", exact: true }).count(), 0);
+    assert.equal(await options.count(), 25, "The first page is usable while more results load");
     for (const viewport of [{ width: 360, height: 740 }, testCase.viewport]) {
       await page.setViewportSize(viewport);
       const fullyVisible = await list.evaluate(el => {
@@ -1394,26 +1460,24 @@ async function assertConfiguratorEfficiency(browser, testCase) {
       });
       assert(fullyVisible >= 5, "The open picker shows at least five complete single-line choices");
     }
-    for (const cursor of [25, 50, 75]) {
-      await moreResults.click();
-      await options.nth(cursor).waitFor({ state: "attached" });
-      assert.equal(browseCursors.at(-1), cursor);
-    }
-    await moreResults.waitFor({ state: "hidden" });
+    await entity.press("ArrowDown");
+    finishBrowse();
+    await list.locator(".sp-entity-catalog-status").waitFor({ state: "hidden" });
+    assert.equal(await list.locator('[aria-selected="true"]').textContent(), "Fixture 00",
+      "Loading more pages preserves the keyboard selection");
     assert.deepStrictEqual(browseCursors, [0, 0, 25, 50, 75]);
     await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await options.nth(90).waitFor({ state: "attached" });
     assert.equal(await options.count(), 91, "Scrolling reaches every compatible, visible entity once");
     assert.deepStrictEqual(await list.locator(".sp-entity-area").allTextContents(), ["Hall", "Office", "No area"]);
-    assert.equal(await options.last().getAttribute("title"), "light.fixture_90");
+    assert.equal(await options.last().textContent(), "Fixture 90");
     await entity.fill("office");
-    await moreResults.waitFor();
-    assert.equal(await options.count(), 25, "Search matches the Home Assistant area");
+    await list.waitFor();
+    await list.locator(".sp-entity-catalog-status").waitFor({ state: "hidden" });
     assert.equal(await list.evaluate(el => el.scrollTop), 0);
-    await moreResults.click();
-    await options.nth(47).waitFor({ state: "attached" });
     assert.equal(await options.count(), 48, "Search pagination keeps all results for the area");
     await entity.fill("reading corner");
+    await list.waitFor();
     await list.locator(".sp-entity-catalog-status").waitFor({ state: "hidden" });
     assert.equal(await options.count(), 1, "Search matches the Home Assistant device name");
     assert.deepStrictEqual(searches, ["old", "desk", "office", "office", "reading corner"]);
@@ -1421,15 +1485,87 @@ async function assertConfiguratorEfficiency(browser, testCase) {
     await entity.press("Enter");
     assert.equal(await entity.inputValue(), "Fixture 89", "The picker displays the selected entity name");
     assert.equal(await entity.getAttribute("aria-expanded"), "false");
+    const restarted = page.waitForRequest(request => {
+      const params = new URL(request.url()).searchParams;
+      return params.get("query") === "" && params.get("cursor") === "0";
+    });
     await entity.click();
     assert.equal(await entity.inputValue(), "light.fixture_89", "Reopening restores the selected entity ID");
-    await moreResults.waitFor();
-    await options.and(page.getByTitle("light.fixture_18", { exact: true })).click();
+    await restarted;
+    await options.getByText("Fixture 18", { exact: true }).click();
     assert.equal(await entity.inputValue(), "Fixture 18", "Reopening allows another entity to be selected");
-    assert.deepStrictEqual(browseCursors, [0, 0, 25, 50, 75, 0], "Reopening starts with the first page");
     await entity.click();
     await page.getByRole("button", { name: "Close settings" }).click();
     assert(!await entity.isVisible(), "Close receives the first click while the list is expanded");
+  } finally {
+    await context.close();
+  }
+}
+
+async function assertEntityPickerSavesIds(browser, testCase) {
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  try {
+    await installRoutes(context, testCase.slug);
+    const image = { entity_id: "image.rain_incoming_home_radar_128km", name: "128 km Rain Radar" };
+    const light = { entity_id: "light.test_desk_lamp", name: "Reading Lamp" };
+    await context.route("**/api/v1/ha/entities/search?*", route => {
+      const params = new URL(route.request().url()).searchParams;
+      return route.fulfill({ json: params.has("request_id")
+        ? { protocol_version: 1, entities: [image, light], next_cursor: null }
+        : { status: "pending", request_id: 1 } });
+    });
+    const posts = [];
+    const page = await context.newPage();
+    page.on("request", request => {
+      if (request.method() === "POST") posts.push(postRecord(request.url()));
+    });
+    await installFakeEventSource(page);
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`);
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await page.evaluate(events => window.__seedEspState(events), seededEvents().concat(
+      { id: "text-screen_saver__camera_entity", state: "" },
+    ));
+
+    const entity = page.locator("#sp-inp-entity");
+    const options = page.locator(".sp-entity-dropdown.sp-open").getByRole("option");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    async function saveCardEntity(record) {
+      const start = posts.length;
+      await save.click();
+      await page.locator(".sp-settings-overlay").waitFor({ state: "hidden" });
+      const post = posts.slice(start).find(entry => /^button[ _]\d+[ _]config$/i.test(entry.name));
+      assert.equal(post?.value?.split(";")[0], record.entity_id, `Card save must send the selected entity ID. Writes: ${JSON.stringify(posts.slice(start))}`);
+    }
+
+    await page.locator(".sp-main [data-slot='1'] .sp-btn-icon").click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.getByRole("button", { name: "Card Settings", exact: true }).click();
+    await entity.fill(light.entity_id);
+    await options.getByText(light.name, { exact: true }).waitFor();
+    await entity.press("ArrowDown");
+    await entity.press("Enter");
+    assert.equal(await entity.inputValue(), light.name);
+    await saveCardEntity(light);
+
+    await page.locator(".sp-empty-cell:not(.sp-info-only-hidden)").first().click();
+    await page.getByRole("button", { name: "Camera Card card type", exact: true }).click();
+    await entity.click();
+    await options.getByText(image.name, { exact: true }).click();
+    assert.equal(await entity.inputValue(), image.name);
+    await saveCardEntity(image);
+
+    await page.getByRole("tab", { name: "Screen" }).click();
+    const screensaver = page.locator("#sp-settings .card").filter({
+      has: page.getByRole("heading", { name: "Screensaver", exact: true }),
+    });
+    await screensaver.getByRole("button", { name: "Screensaver", exact: true }).click();
+    await screensaver.getByRole("button", { name: "Timer", exact: true }).click();
+    await page.locator("#sp-set-clock-mode").selectOption("camera");
+    const start = posts.length;
+    await page.locator("#sp-set-screensaver-camera").click();
+    await options.getByText(image.name, { exact: true }).click();
+    await waitForPost(posts, { name: "screen_saver__camera_entity", action: "set", value: image.entity_id },
+      "Screensaver save must send the selected entity ID", start);
   } finally {
     await context.close();
   }
@@ -1588,16 +1724,21 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
   );
   assert.strictEqual(
     settingsPlacement.Idle?.section,
-    "Appearance",
-    `${label}: idle settings should be grouped with appearance controls`,
+    "Display",
+    `${label}: Idle should be grouped under Display`,
   );
   assert.strictEqual(
-    settingsPlacement.Idle?.index,
+    settingsPlacement.Subpages?.index,
     settingsPlacement.Theme?.index + 1,
-    `${label}: idle settings should appear immediately below Theme`,
+    `${label}: Subpages settings should appear immediately below Theme`,
   );
-  assert.strictEqual(settingsPlacement["Clock Bar"]?.section, "Appearance",
-    `${label}: clock bar settings should be grouped with appearance controls`);
+  assert.strictEqual(settingsPlacement["Clock Bar"]?.section, "Display",
+    `${label}: Clock Bar should be grouped under Display`);
+  assert.strictEqual(
+    settingsPlacement["Clock Bar"]?.index,
+    settingsPlacement.Idle?.index + 1,
+    `${label}: Clock Bar should appear immediately below Idle`,
+  );
   assert.deepStrictEqual(await page.locator(".sp-nav [role='tab']").allTextContents(),
     ["Layout", "Screen", "System"], `${label}: System follows Screen in primary navigation`);
   await page.getByRole("tab", { name: "System", exact: true }).click();
@@ -1651,7 +1792,7 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
       await firmwareCard
         .locator(".sp-fw-subpanels > .sp-disclosure")
         .evaluateAll((nodes) => nodes.map((node) => node.id)),
-      ["sp-fw-updates-panel", "sp-fw-auto-panel", "sp-fw-wifi-panel", "sp-fw-previous-panel"],
+      ["sp-fw-updates-panel", "sp-fw-auto-panel", "sp-fw-channel-panel", "sp-fw-wifi-panel", "sp-fw-previous-panel"],
       `${label}: firmware sub-panels should use the requested order`,
     );
     assert.strictEqual(
@@ -1906,6 +2047,8 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
     assert(await cameraPanel.evaluate(panel => parseFloat(getComputedStyle(panel).borderTopWidth) > 0 && parseFloat(getComputedStyle(panel).paddingLeft) > 0), `${label}: camera panel has a visible border and inset padding`);
     for (const id of ["sp-set-screensaver-camera", "sp-set-screensaver-camera-image-mode", "sp-set-ss-clock-overlay", "sp-set-ss-metadata-overlay", "sp-set-screensaver-metadata"])
       assert.strictEqual(await cameraPanel.locator(`#${id}`).count(), 1, `${label}: ${id} belongs to the camera panel`);
+    assert.strictEqual(await cameraPanel.locator("#sp-set-ss-slideshow-progress").count(), 0,
+      `${label}: the Companion owns the progress ring setting`);
     assert(await metadataRow.isVisible(), `${label}: Camera mode offers Display Metadata`);
     assert.strictEqual(await metadataInput.isVisible(), false, `${label}: disabled metadata hides its entity field`);
     const metadataPostStart = posts.length;
@@ -2326,7 +2469,10 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
       .isVisible()),
     `${label}: Home Assistant settings card should be collapsed by default`,
   );
-  await homeAssistantSettingsCard.locator(".card-header").click();
+  const homeAssistantHeader = homeAssistantSettingsCard.locator(".card-header");
+  const connectedBadge = homeAssistantHeader.locator(".sp-card-badge");
+  assert(await connectedBadge.isHidden(), `${label}: unknown health does not show Connected`);
+  await homeAssistantHeader.click();
   assert.strictEqual(
     await homeAssistantSettingsCard.locator("#sp-set-ha-artwork-protocol").isVisible(),
     false,
@@ -2354,11 +2500,33 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
     "Automatic",
     `${label}: Home Assistant artwork endpoint should default to Automatic`,
   );
+  const endpointStatus = homeAssistantSettingsCard.locator("#sp-ha-artwork-endpoint-status");
+  const endpointHealth = homeAssistantSettingsCard.locator("#sp-ha-artwork-endpoint-health");
   assert.strictEqual(
-    await homeAssistantSettingsCard.locator("#sp-ha-artwork-endpoint-status").textContent(),
+    await endpointStatus.textContent(),
     "Home Assistant artwork endpoint: Automatic — http://192.0.2.10.",
     `${label}: Home Assistant artwork endpoint status should render`,
   );
+  assert(await endpointStatus.isVisible());
+  assert(await endpointHealth.isHidden());
+  const setEndpointHealth = state => page.evaluate(value => window.__seedEspState([
+    { id: "text_sensor-home_assistant_artwork_endpoint_health", state: value },
+  ]), state);
+  await setEndpointHealth("Images received");
+  assert(await endpointStatus.isHidden(), `${label}: successful downloads hide the endpoint`);
+  assert.strictEqual(await endpointHealth.textContent(), "Images received");
+  assert(await endpointHealth.locator(":scope.sp-info-panel.sp-success > .mdi-check:first-child").isVisible());
+  assert(await connectedBadge.isHidden(), `${label}: expanded card shows the full status`);
+  await homeAssistantHeader.click();
+  assert(await connectedBadge.isVisible(), `${label}: collapsed card shows Connected after receiving images`);
+  assert.strictEqual(await connectedBadge.textContent(), "Connected");
+  await setEndpointHealth("Access denied");
+  assert(await connectedBadge.isHidden(), `${label}: connection failure clears Connected`);
+  await homeAssistantHeader.click();
+  assert(await endpointStatus.isVisible(), `${label}: failures restore the endpoint`);
+  assert.strictEqual(await endpointHealth.innerText(), "Access denied");
+  assert(await endpointHealth.locator(".mdi-check").isHidden());
+  assert.strictEqual(await homeAssistantSettingsCard.locator(".sp-success").count(), 0);
   const endpointModePostsBefore = posts.length;
   await homeAssistantSettingsCard.locator("#sp-set-ha-artwork-endpoint-mode").selectOption("Manual");
   await waitForPost(
@@ -2411,6 +2579,28 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
     0,
     `${label}: unsupported artwork base URL field should not render`,
   );
+  await page.evaluate(() => window.__seedEspState([
+    { id: "text_sensor-home_assistant_artwork_endpoint_status", state: "Manual — http://ha.example.test:8123" },
+    { id: "text_sensor-home_assistant_artwork_endpoint_health", state: "Manual connection" },
+  ]));
+  assert.strictEqual(await endpointHealth.innerText(), "Manual connection");
+  const automaticPostsBefore = posts.length;
+  await homeAssistantSettingsCard.locator("#sp-set-ha-artwork-endpoint-mode").selectOption("Automatic");
+  assert.strictEqual(await endpointHealth.innerText(), "Checking connection");
+  assert.strictEqual(await endpointStatus.textContent(), "Home Assistant artwork endpoint: Discovering.");
+  await waitForPost(posts,
+    { domain: "select", name: "home_assistant_artwork_endpoint_mode", action: "set", option: "Automatic" },
+    `${label}: switch to automatic artwork check`,
+    automaticPostsBefore,
+  );
+  await setEndpointHealth("Connection checked");
+  assert(await endpointStatus.isVisible(), `${label}: connection check alone does not hide endpoint details`);
+  await homeAssistantHeader.click();
+  assert(await connectedBadge.isVisible(), `${label}: collapsed card shows Connected after a connection check`);
+  await homeAssistantHeader.click();
+  await setEndpointHealth("Images received");
+  assert(await endpointStatus.isHidden());
+  assert(await endpointHealth.locator(".mdi-check").isVisible());
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > window.innerWidth + 1,
   );
@@ -2810,8 +3000,20 @@ async function assertEmptyCellSettings(page, posts, label) {
   );
   assert(
     await page.locator("#sp-card-type-picker").isVisible(),
-    `${label}: new card draft shows the card type grid`,
+    `${label}: new card draft shows the card type list`,
   );
+  const picker = page.locator("#sp-card-type-picker");
+  assert.strictEqual(await picker.locator(".sp-card-type-description").count(), 0,
+    `${label}: card options show names without subtitles`);
+  assert(await picker.getByRole("button").evaluateAll(rows => {
+    const bounds = rows.map(row => row.getBoundingClientRect());
+    return bounds.length > 1 && bounds.every((row, index) => !index ||
+      (row.left === bounds[0].left && row.width === bounds[0].width && row.top >= bounds[index - 1].bottom));
+  }), `${label}: card options form one vertical column`);
+  const close = page.getByRole("button", { name: "Close settings" });
+  const closeTop = (await close.boundingBox()).y;
+  await picker.getByRole("button").last().scrollIntoViewIfNeeded();
+  assert.strictEqual((await close.boundingBox()).y, closeTop, `${label}: Close stays in place when the card list scrolls`);
   const switchTypeOption = page.getByRole("button", {
     name: "Switch card type",
   });
@@ -3826,11 +4028,15 @@ async function assertAllCardSettingsGrouped(page, posts, label) {
       for (const typeValue of typeOptions) {
         await typeSelect.selectOption(typeValue);
         await assertGrouped(`${cardOption.label} / ${typeValue || "default"}`);
-        if (cardOption.value === "weather" && typeValue) {
+        if (cardOption.value === "weather" && typeValue === "radar") {
+          assert.strictEqual(await cardSettings.count(), 1, `${label}: Radar groups its image options in Card Settings`);
+          assert.strictEqual(await cardSettings.locator('[id$="-image-label-toggle"]').count(), 1,
+            `${label}: Radar Card Settings should include Show Label`);
+        } else if (cardOption.value === "weather" && typeValue) {
           assert.strictEqual(
             await cardSettings.count(),
             0,
-            `${label}: Weather ${typeValue} forecast should not show empty Card Settings`,
+            `${label}: Weather ${typeValue} should omit empty Card Settings`,
           );
         }
       }
@@ -4534,6 +4740,54 @@ async function assertNumberActionRequiresValue(page, posts, label) {
   );
 }
 
+async function assertClimateModalTabOrder(browser, testCase) {
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  await installRoutes(context, testCase.slug);
+  const page = await context.newPage();
+  const posts = [];
+  page.on("request", request => {
+    if (request.method() === "POST") posts.push(postRecord(request.url()));
+  });
+  await installFakeEventSource(page);
+  const openEditor = async () => {
+    await page.locator('.sp-main [data-slot="3"]').click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.getByRole("button", { name: "Modal Settings", exact: true }).click();
+  };
+  const order = () => page.locator(".sp-light-tab-row").evaluateAll(rows => rows.map(row => row.dataset.tab));
+  try {
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await page.evaluate(events => window.__seedEspState(events), seededEvents());
+    await page.getByRole("tab", { name: "Layout" }).click();
+    await openEditor();
+
+    const original = ["temperature", "mode", "preset", "fan", "swing", "horizontal_swing"];
+    assert.deepStrictEqual(await order(), original, "Climate tabs start in their default order");
+    const handle = await page.getByRole("button", { name: "Drag Fan", exact: true }).boundingBox();
+    const mode = await page.locator('.sp-light-tab-row[data-tab="mode"]').boundingBox();
+    const targetX = mode.x + 30;
+    const targetY = mode.y + 4;
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(targetX, targetY, { steps: 10 });
+    await page.mouse.move(targetX + 1, targetY);
+    await page.mouse.up();
+
+    const expected = ["temperature", "fan", "mode", "preset", "swing", "horizontal_swing"];
+    assert.deepStrictEqual(await order(), expected, "Dragging Fan places it before Mode");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
+    await openEditor();
+    assert.deepStrictEqual(await order(), expected, "The dragged tab order persists after Save and reopen");
+    const saved = posts.findLast(post => post.name === "button_3_config");
+    assert(saved?.value.includes("climate_tabs=" + encodeURIComponent(expected.join("|"))),
+      "Save sends the dragged Climate tab order to the panel");
+  } finally {
+    await context.close();
+  }
+}
+
 async function assertMediaModalSettingsJourney(browser, testCase) {
   const context = await browser.newContext({ viewport: testCase.viewport });
   await installRoutes(context, testCase.slug);
@@ -4719,7 +4973,33 @@ async function assertSpeakerGroupEditorAndPreview(page, posts, label) {
   await homeIconOption.click();
   await page.waitForSelector('.sp-main [data-slot="4"] .mdi-home', { state: "attached" });
   assert(await page.locator('.sp-main [data-slot="4"] .mdi-home').count(), `${label}: speaker group preview should use its selected icon`);
-  await helper.fill("");
+  const queries = [];
+  await page.route("**/api/v1/ha/entities/search?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.has("request_id")) {
+      const legacy = { entity_id: "sensor.speaker_group_2", name: "Speaker Group 2" };
+      const custom = { entity_id: "sensor.downstairs_audio", name: "Downstairs Audio" };
+      const entities = params.get("request_id") === "401" ? [legacy, custom]
+        : [{ entity_id: "sensor.office_current", name: "Office Current", area_name: "Office" }];
+      return route.fulfill({ json: { protocol_version: 1, entities, next_cursor: null } });
+    }
+    queries.push({ query: params.get("query"), field: params.get("field"), area: params.get("area") });
+    const requestId = params.get("query") === "sensor.speaker_group" ? 401 : 402;
+    return route.fulfill({ status: 202, json: { status: "pending", request_id: requestId } });
+  });
+  await helper.focus();
+  const options = page.locator(".sp-entity-dropdown.sp-open .sp-entity-option");
+  await options.getByText("Downstairs Audio", { exact: true }).waitFor();
+  assert.deepStrictEqual(queries, [{ query: "sensor.speaker_group", field: "sensor", area: null }]);
+  assert.equal(await options.count(), 2, `${label}: browse includes suffixed and renamed groups`);
+  await helper.fill("sensor.speaker_group_2");
+  await page.waitForFunction(() =>
+    document.querySelectorAll(".sp-entity-dropdown.sp-open .sp-entity-option").length === 1
+    && !document.querySelector(".sp-entity-dropdown.sp-open .sp-entity-catalog-status"));
+  assert.deepStrictEqual(queries, [{ query: "sensor.speaker_group", field: "sensor", area: null }],
+    `${label}: typing filters the speaker list without searching unrelated sensors`);
+  await options.getByText("Speaker Group 2", { exact: true }).click();
+  await page.unroute("**/api/v1/ha/entities/search?*");
   await page.getByRole("button", { name: "Save" }).click();
   await waitForPost(
     posts,
@@ -4735,6 +5015,8 @@ async function assertSpeakerGroupEditorAndPreview(page, posts, label) {
     "Home",
     `${label}: speaker group should save the selected icon`,
   );
+  assert.match(String(saved?.value), /speaker_group_entity=sensor\.speaker_group_2/,
+    `${label}: selected discovery sensor is saved as its Home Assistant entity ID`);
   await page.waitForFunction(() => {
     var overlay = document.querySelector(".sp-settings-overlay");
     return overlay && !overlay.classList.contains("sp-visible");
@@ -5347,15 +5629,10 @@ async function assertBackupImportSmoke(page, posts, testCase) {
   }
 }
 
-async function entitySuggestionValues(
-  page,
-  inputSelector,
-  query = "light",
-  expectedValues = [],
-) {
+async function entitySuggestionNames(page, inputSelector, query, expectedName) {
   await page.locator(inputSelector).fill(query);
   const suggestions = await page.waitForFunction(
-    ({ selector, query, expectedValues }) => {
+    ({ selector, query, expectedName }) => {
       const input = document.querySelector(selector);
       const normalizedQuery = String(query || "").toLowerCase();
       if (!input || String(input.value || "").toLowerCase() !== normalizedQuery)
@@ -5366,20 +5643,10 @@ async function entitySuggestionValues(
         ),
       );
       if (!options.length) return false;
-      const values = options.map(option => option.querySelector(".sp-entity-option-id")?.textContent || option.textContent);
-      if (
-        !options.every((option) =>
-          String(option.textContent || "")
-            .toLowerCase()
-            .includes(normalizedQuery),
-        )
-      )
-        return false;
-      if (!expectedValues.every((value) => values.indexOf(value) !== -1))
-        return false;
-      return values;
+      const names = options.map(option => option.querySelector(".sp-entity-option-name")?.textContent);
+      return names.includes(expectedName) && names;
     },
-    { selector: inputSelector, query, expectedValues },
+    { selector: inputSelector, query, expectedName },
   );
   return suggestions.jsonValue();
 }
@@ -5391,25 +5658,26 @@ async function assertEditSmoke(page, posts, errors) {
 
   await page.locator('.sp-main [data-slot="1"]').click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const switchSuggestions = await entitySuggestionValues(
-    page,
-    "#sp-inp-entity",
-    "light",
-    ["light.kitchen"],
-  );
-  assert(
-    switchSuggestions.includes("light.kitchen"),
-    "switch card suggestions include a recently used light",
-  );
-  assert(
-    !switchSuggestions.includes("sensor.energy"),
-    "switch card suggestions exclude recently used sensors",
-  );
-  assert(
-    !switchSuggestions.includes("media_player.living"),
-    "switch card suggestions exclude recently used media players",
-  );
+  const catalogRoute = "**/api/v1/ha/entities/search?*";
+  await page.route(catalogRoute, route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (!params.has("request_id")) {
+      return route.fulfill({ status: 202, json: { status: "pending", request_id: 1 } });
+    }
+    return route.fulfill({ json: {
+      protocol_version: 1,
+      entities: [
+        { entity_id: "light.kitchen", name: "Kitchen" },
+        { entity_id: "switch.hall", name: "Hall" },
+      ],
+      next_cursor: null,
+    } });
+  });
+  const switchSuggestions = await entitySuggestionNames(page, "#sp-inp-entity", "light", "Kitchen");
+  assert.deepStrictEqual(switchSuggestions, ["Kitchen"],
+    "Search by entity ID matches the light in the live catalog and displays its name");
   await page.locator("#sp-inp-entity").press("Escape");
+  await page.unroute(catalogRoute);
   await page
     .locator(".sp-settings-modal .sp-disclosure")
     .filter({ hasText: "Card Settings" })
@@ -5512,6 +5780,10 @@ async function openPasteCardCodeDialog(page) {
   assert.strictEqual(menuLabels[0].trim(), "Create Card", "empty-slot menu starts with Create Card");
   const createSubpageIndex = menuLabels.findIndex((text) => text.trim() === "Create Subpage");
   assert.strictEqual(createSubpageIndex, 1, "home empty-slot menu shows Create Subpage second");
+  assert.ok(
+    !menuLabels.some((text) => text.trim() === "Suggest Room Layout"),
+    "home empty-slot menu does not offer room layout suggestions",
+  );
   assert.strictEqual(menuLabels.at(-1).trim(), "Paste Code", "empty-slot menu ends with Paste Code");
   const trailingMenuStructure = await menu.locator(":scope > *").evaluateAll((elements) =>
     elements.slice(-2).map((element) =>
@@ -6242,6 +6514,7 @@ async function assertNightScheduleSensorControls(page, posts, label) {
   const actions = card.locator("#sp-set-schedule-actions");
   const actionSelect = card.locator("#sp-set-schedule-mode");
   const wakeTimeout = card.locator("#sp-set-schedule-wake-timeout");
+  const wakeBrightness = card.locator("#sp-set-schedule-wake-brightness");
   const dimmedBrightness = card.locator("#sp-set-schedule-dimmed-brightness");
   const clockBrightness = card.locator("#sp-set-schedule-clock-brightness");
   const clockTextColor = card.locator("#sp-set-schedule-clock-text-color");
@@ -6286,6 +6559,17 @@ async function assertNightScheduleSensorControls(page, posts, label) {
     `${label}: Time mode should leave space before the night action controls`,
   );
   assert(await wakeTimeout.isVisible(), `${label}: Screen Off should show wake controls`);
+  before = posts.length;
+  await wakeBrightness.press("Home");
+  await waitForPost(
+    posts,
+    { domain: "number", name: "screen__schedule_wake_brightness", action: "set", value: "1" },
+    `${label}: Night Schedule saves 1% wake brightness`,
+    before,
+  );
+  assert.strictEqual(await wakeBrightness.inputValue(), "1");
+  await wakeBrightness.press("ArrowRight");
+  assert.strictEqual(await wakeBrightness.inputValue(), "2", `${label}: wake brightness changes in 1% steps`);
   assert.strictEqual(
     await dimmedBrightness.isVisible(),
     false,
@@ -6568,14 +6852,21 @@ async function assertInlineCardNames(page, nativeState, label) {
   assert.strictEqual(await input.count(), 0, `${label}: modified clicks still select`);
   await page.locator('.sp-main [data-slot="3"] .sp-subpage-badge').click();
   await title.click();
-  await input.fill("Subpage lamp");
+  // A literal "Auto" title must survive trimming the default icon fields.
+  await input.fill("Auto");
   await input.press("Enter");
-  await waitForNativeState(nativeState, () => nativeState.document.subpages[3].includes("Subpage lamp"), `${label}: save subpage card name`);
+  await waitForNativeState(nativeState, () => nativeState.document.subpages[3].includes("Auto") &&
+    !nativeState.document.subpages[3].includes("Kitchen"), `${label}: save subpage card name`);
   assert.strictEqual(nativeState.document.buttons[1], original, `${label}: subpage rename leaves main alone`);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => window.__eventSources?.length > 0);
+  await seedNativeDocument(page, nativeState);
+  await page.locator('.sp-main [data-slot="3"] .sp-subpage-badge').click();
+  assert.strictEqual(await title.textContent(), "Auto", "literal Auto survives a panel refresh");
   await title.click();
   await input.fill("Kitchen");
   await input.press("Enter");
-  await waitForNativeState(nativeState, () => nativeState.document.subpages[3].includes("Kitchen") && !nativeState.document.subpages[3].includes("Subpage lamp"), `${label}: restore subpage name`);
+  await waitForNativeState(nativeState, () => nativeState.document.subpages[3].includes("Kitchen"), `${label}: restore subpage name`);
   const back = page.locator('.sp-back-btn .sp-editable-title');
   await back.click();
   await input.fill("Return home");
@@ -6930,9 +7221,12 @@ async function assertNativeProfileJourney(browser, testCase, documentVersions = 
       waitUntil: "domcontentloaded",
     });
     await page.waitForSelector("#sp-app");
-    await page.waitForFunction(
-      () => window.__eventSources && window.__eventSources.length > 0,
-    );
+    await page.waitForFunction(() => window.__eventSources?.at(-1)?.readyState === 1);
+    if (testCase.exerciseInteractions) {
+      // Wait for the saved layout before seeding events that also render the grid.
+      // A late startup response would otherwise clear a newly selected empty slot.
+      await page.locator('.sp-main [data-slot="2"]').getByText("Energy", { exact: true }).waitFor();
+    }
     await seedNativeDocument(page, nativeState);
     if (testCase.exerciseInteractions) await assertGuestWifiSettings(page, testCase.name);
 
@@ -7396,8 +7690,8 @@ async function assertTimerEntityValidation(page) {
 
 async function runCase(browser, testCase) {
   const context = await browser.newContext({ viewport: testCase.viewport });
-  const expectedMissingEntityUrls = new Set();
-  await installRoutes(context, testCase.slug, { expectedMissingEntityUrls });
+  const expectedMissingReadUrls = new Set();
+  await installRoutes(context, testCase.slug, { expectedMissingReadUrls });
   const page = await context.newPage();
   const errors = [];
   const posts = [];
@@ -7407,9 +7701,9 @@ async function runCase(browser, testCase) {
   page.on("console", (message) => {
     if (message.type() === "error" &&
         message.text() === "Failed to load resource: the server responded with a status of 404 (Not Found)" &&
-        expectedMissingEntityUrls.has(message.location().url)) return;
+        expectedMissingReadUrls.has(message.location().url)) return;
     if (message.type() === "error" || message.type() === "warning")
-      errors.push(`[${message.type()}] ${message.text()}`);
+      errors.push(`[${message.type()}] ${message.text()} (${message.location().url})`);
   });
   page.on("request", (request) => {
     const requestUrl = new URL(request.url());
@@ -7557,6 +7851,62 @@ async function runCase(browser, testCase) {
   }
 }
 
+async function assertHomeAssistantArtworkWithoutEvents(browser) {
+  const testCase = CASES.find(item => item.slug === "guition-esp32-p4-jc1060p470-v2");
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  await installRoutes(context, testCase.slug, { nativeState: nativeConfigState(testCase.slug) });
+  let mode = "Manual";
+  let health = "Manual connection";
+  let automaticHealthReads = 0;
+  await context.route("http://espcontrol.test/**", route => {
+    const url = new URL(route.request().url());
+    const name = decodeURIComponent(url.pathname).toLowerCase().replaceAll(" ", "_");
+    if (name === "/text_sensor/home_assistant_artwork_connection_health") {
+      const reported = health;
+      if (mode === "Automatic" && ++automaticHealthReads === 1) health = "Images received";
+      return route.fulfill({ json: { id: "text_sensor/Home Assistant Artwork Connection Health", state: reported } });
+    }
+    if (name === "/text_sensor/home_assistant_artwork_endpoint") {
+      return route.fulfill({ json: { id: "text_sensor/Home Assistant Artwork Endpoint", state: mode + " — http://ha.test:8123" } });
+    }
+    if (name === "/select/home_assistant_artwork_connection" || name === "/select/home_assistant_artwork_endpoint_mode") {
+      return route.fulfill({ json: { id: "select/Home Assistant Artwork Connection", state: mode } });
+    }
+    if (route.request().method() === "POST" && name.startsWith("/select/home_assistant_artwork_")) {
+      assert.equal(url.searchParams.get("option"), "Automatic");
+      mode = "Automatic";
+      health = "Checking connection";
+      return route.fulfill({ status: 200 });
+    }
+    return route.fallback();
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(`http://espcontrol.test/${testCase.slug}`);
+    await page.getByRole("tab", { name: "System", exact: true }).click();
+    const card = page.locator("#sp-device .card").filter({
+      has: page.getByRole("heading", { name: "Home Assistant", exact: true }),
+    });
+    await card.locator(".card-header").click();
+    const endpoint = card.locator("#sp-ha-artwork-endpoint-status");
+    const connection = card.locator("#sp-set-ha-artwork-endpoint-mode");
+    const received = card.locator("#sp-ha-artwork-endpoint-health");
+    await page.getByText("Manual connection", { exact: true }).waitFor();
+    assert.equal(await connection.inputValue(), "Manual");
+    await connection.selectOption("Automatic");
+    assert.equal(await received.innerText(), "Checking connection");
+    await card.locator(".card-header").click();
+    await card.locator(".sp-card-badge").waitFor({ state: "visible", timeout: 5000 });
+    await card.locator(".card-header").click();
+    await received.locator(".mdi-check:first-child").waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(await received.innerText(), "Images received");
+    assert(await endpoint.isHidden());
+    assert(automaticHealthReads >= 2, "the editor continues polling with the event stream disabled");
+  } finally {
+    await context.close();
+  }
+}
+
 async function assertHostedCompatibility(browser) {
   const testCase = CASES.find(item => item.slug === "guition-esp32-p4-jc8012p4a1-v2");
   const context = await browser.newContext({ viewport: testCase.viewport });
@@ -7696,9 +8046,10 @@ async function assertFirmwareReleaseChannel(browser) {
     const path = new URL(route.request().url()).pathname;
     const version = path.includes("/nightly/") ? "v0.0.0-nightly.48500700933" : path.includes("/stable/") ? "v2.16.2" : "v2.18.1";
     const ota = { path: `${testCase.slug}.ota.bin`, md5: "0".repeat(32) };
+    const release = path.includes("/nightly/") ? { version, release_date: "2026-12-11" } : { version };
     const json = path.endsWith("versions.json")
-      ? { device: testCase.slug, versions: [{ version, ota }] }
-      : { version, builds: [{ ota }] };
+      ? { device: testCase.slug, versions: [{ ...release, ota }] }
+      : { ...release, builds: [{ ota }] };
     return route.fulfill({ json, headers: { "Access-Control-Allow-Origin": "*" } });
   });
   const page = await context.newPage();
@@ -7720,7 +8071,8 @@ async function assertFirmwareReleaseChannel(browser) {
     await updates.locator(".sp-disclosure-button").click();
     await updates.getByText("Stable v2.16.2", { exact: true }).waitFor();
     assert.equal(await channel.inputValue(), "Stable");
-    for (const [option, version] of [["Latest", "Standard v2.18.1"], ["Nightly", "Nightly v0.0.0-nightly.48500700933"], ["Stable", "Stable v2.16.2"]]) {
+    const nightlyLabel = "Nightly 2026-12-11 (v0.0.0-nightly.48500700933)";
+    for (const [option, version] of [["Latest", "Standard v2.18.1"], ["Nightly", nightlyLabel], ["Stable", "Stable v2.16.2"]]) {
       await channel.selectOption(option);
       await updates.getByText(version, { exact: true }).waitFor();
       await updates.getByText("Stable v2.16.0", { exact: true }).waitFor();
@@ -7737,7 +8089,7 @@ async function assertFirmwareReleaseChannel(browser) {
     await page.evaluate(() => window.__seedEspState([{
       id: "select-firmware__release_channel", state: "Nightly",
     }]));
-    await updates.getByText("Nightly v0.0.0-nightly.48500700933", { exact: true }).waitFor();
+    await updates.getByText(nightlyLabel, { exact: true }).waitFor();
     assert.equal(await channel.inputValue(), "Nightly", "an external channel change refreshes the selector");
   } finally {
     await context.close();
@@ -8280,8 +8632,13 @@ async function assertCardCurveSettings(browser, testCase) {
       const appearance = page.locator("#sp-settings .card").filter({ has: page.locator("#sp-set-card-curve") });
       if (!(await page.locator("#sp-set-card-curve").isVisible())) await appearance.locator(".card-header").click();
       await page.locator("#sp-set-card-curve").waitFor({ state: "visible" });
-      assert.deepStrictEqual(await page.locator("#sp-settings .card-header h3").allTextContents().then(titles => titles.slice(0, 3)),
-        ["Active Colour", "Card Style", "Theme"], "corner settings must own only the three non-wallpaper Appearance panels");
+      const headings = await page.locator("#sp-settings .sp-settings-status-title, #sp-settings .card-header h3").allTextContents();
+      const displayStart = headings.indexOf("Display");
+      const sleepStart = headings.indexOf("Sleep & Schedule");
+      assert.deepStrictEqual(headings.slice(0, displayStart),
+        ["Appearance", "Active Colour", "Card Style", "Theme", "Subpages"], "Appearance contains the appearance cards");
+      assert.deepStrictEqual(headings.slice(displayStart + 1, sleepStart).slice(-2),
+        ["Idle", "Clock Bar"], "Idle and Clock Bar are grouped under Display");
       assert.strictEqual(await page.locator("#sp-set-wallpaper, #sp-set-card-transparency, #sp-set-active-card-transparency").count(), 0,
         "wallpaper controls belong exclusively to the wallpaper PR");
     };
@@ -8737,9 +9094,31 @@ async function assertS3ForecastEditorLayout(browser) {
   const slug = 'guition-esp32-s3-4848s040';
   const nativeState = nativeConfigState(slug);
   nativeState.document.buttons[1] = 'weather.home;;Auto;Auto;;;weather;daily';
+  nativeState.document.buttons[2] = 'camera.original;;Auto;Auto;;;image';
+  nativeState.document.buttons[4] = 'light.hall;Hall;Lightbulb;Auto';
+  const radarSources = [
+    { entity_id: "camera.generic_radar", name: "Local Radar Feed" },
+    { entity_id: "image.rain_incoming_radar_64km", name: "Rain Incoming Neighbourhood" },
+  ];
   nativeState.document.settings.button_order = '1x,2,3w,4,5,6';
   const context = await browser.newContext({ viewport: { width: 1000, height: 900 } });
   await installRoutes(context, slug, { nativeState });
+  const radarSearches = new Map();
+  await context.route("**/api/v1/ha/entities/search?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const requestId = params.get("request_id");
+    if (!requestId) {
+      const id = radarSearches.size + 1;
+      radarSearches.set(String(id), (params.get("query") || "").toLowerCase());
+      return route.fulfill({ json: { status: "pending", request_id: id } });
+    }
+    const query = radarSearches.get(requestId);
+    return route.fulfill({ json: {
+      protocol_version: 1,
+      entities: radarSources.filter(source => source.name.toLowerCase().includes(query)),
+      next_cursor: null,
+    } });
+  });
   const page = await context.newPage();
   await installFakeEventSource(page);
   try {
@@ -8761,7 +9140,7 @@ async function assertS3ForecastEditorLayout(browser) {
     await page.waitForSelector(".sp-settings-overlay.sp-visible");
     const modeSelect = page.locator('[id$="weather-display"]');
     assert.deepStrictEqual(await modeSelect.locator('option').allTextContents(),
-      ["Air Pressure", "Current Conditions", "Forecast", "Humidity", "Rainfall", "Temperature", "Visibility", "Wind"]);
+      ["Air Pressure", "Current Conditions", "Forecast", "Humidity", "Radar", "Rainfall", "Temperature", "Visibility", "Wind"]);
     assert.strictEqual(await modeSelect.inputValue(), "forecast");
     assert.strictEqual(await page.locator('[id$="weather-period"]').inputValue(), "daily");
     assert.deepStrictEqual(await page.locator('[id$="weather-period"] option').allTextContents(), ["Today", "Tomorrow", "Week"]);
@@ -8810,6 +9189,55 @@ async function assertS3ForecastEditorLayout(browser) {
     assert.strictEqual(await page.locator('[id$="weather-period"]').inputValue(), "today", "New Forecast selection defaults to Today");
     assert.strictEqual(await page.locator('.sp-settings-modal input[id$="entity"]').inputValue(), "weather.home", "Switching between weather types retains the weather entity");
     console.log('Grouped Forecast editor: alphabetic types, Today/Tomorrow/Week period changes, legacy values, save/reload and conditional Period passed.');
+
+    await modeSelect.selectOption("radar");
+    const radarEntity = page.getByLabel("Radar Entity", { exact: true });
+    assert.strictEqual(await radarEntity.inputValue(), "", "Radar clears the previous weather entity");
+    assert.strictEqual(await page.getByLabel("Image fit", { exact: true }).inputValue(), "fit");
+    await radarEntity.fill("weather.home");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText("Choose a camera or image entity.", { exact: true }).waitFor();
+    async function pickSource(field, { name }) {
+      await field.fill(name);
+      await page.getByRole("option", { name, exact: false }).click();
+      await field.focus();
+      await page.getByLabel("Name", { exact: true }).focus();
+      assert.strictEqual(await field.inputValue(), name, "The picker shows the friendly name after blur");
+    }
+    for (const source of radarSources) {
+      const entity = source.entity_id;
+      await pickSource(radarEntity, source);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await waitForNativeState(nativeState, () => {
+        const card = nativeState.document.buttons[1] || "";
+        return card.startsWith(entity + ";") && card.includes(";image;;") && card.includes("weather_radar");
+      }, "Radar saved with the image runtime and the selected Home Assistant entity");
+      await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
+      await page.reload();
+      await page.waitForSelector("#sp-app");
+      await seedNativeDocument(page, nativeState);
+      await page.locator('.sp-main [data-slot="1"] .sp-image-preview').waitFor();
+      await page.locator('.sp-main [data-slot="1"]').click();
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
+      assert.strictEqual(await modeSelect.inputValue(), "radar");
+      assert.strictEqual(await radarEntity.inputValue(), entity, "Weather Radar and its entity survive a reload");
+    }
+    await modeSelect.selectOption("forecast");
+    assert.strictEqual(await page.getByLabel("Weather Entity", { exact: true }).inputValue(), "");
+    assert.strictEqual(await page.locator('[id$="weather-period"]').inputValue(), "today");
+    await page.getByLabel("Weather Entity", { exact: true }).fill("weather.home");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
+    await page.locator('.sp-main [data-slot="2"]').click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    const cameraEntity = page.locator(".sp-settings-modal").getByLabel("Camera Entity", { exact: true });
+    await pickSource(cameraEntity, radarSources[0]);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await waitForNativeState(nativeState,
+      () => (nativeState.document.buttons[2] || "").startsWith(radarSources[0].entity_id + ";"),
+      "Camera saves the selected entity ID");
+    await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
+    console.log("Weather Radar and Camera save selected entity IDs when friendly names are displayed.");
 
   } finally { await context.close(); }
 }
@@ -8988,6 +9416,160 @@ async function assertCameraScreensaverDimming(browser, testCase) {
 }
 
 
+async function assertSubpageChevronSetting(browser) {
+  const slug = "esp32-p4-86";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] = ";Rooms;Folder;Auto;;;subpage;;";
+  nativeState.document.subpages[1] = "~B";
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  try {
+    await installRoutes(context, slug, { nativeState });
+    const page = await context.newPage();
+    const posts = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).hostname === "espcontrol.test")
+        posts.push(postRecord(request.url()));
+    });
+    await installFakeEventSource(page);
+    await page.goto("http://espcontrol.test/" + slug + "?events=1");
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    const preview = page.locator(".sp-main");
+    const badge = preview.locator('[data-slot="1"] .sp-subpage-badge');
+    await badge.waitFor({ state: "visible" });
+
+    const screen = page.getByRole("tab", { name: "Screen", exact: true });
+    const layout = page.getByRole("tab", { name: "Layout", exact: true });
+    const subpages = page.locator("#sp-settings .card").filter({
+      has: page.getByRole("heading", { name: "Subpages", exact: true }),
+    });
+    const toggle = page.locator("#sp-set-subpage-chevron");
+    const label = subpages.locator('label[for="sp-set-subpage-chevron"]');
+    await screen.click();
+    if (!(await label.isVisible()))
+      await subpages.locator(".card-header").click();
+    assert(!(await toggle.isChecked()), "panel chevrons default to off");
+    await label.click();
+    await waitForPost(posts, { domain: "switch", name: "screen__subpage_chevron", action: "turn_on" },
+      "show Subpage chevrons on the panel");
+    await layout.click();
+    await badge.waitFor();
+
+    await screen.click();
+    await label.click();
+    await waitForPost(posts, { domain: "switch", name: "screen__subpage_chevron", action: "turn_off" },
+      "hide Subpage chevrons on the panel");
+    await layout.click();
+
+    // Confirm a live panel update leaves subpage navigation available in the editor.
+    await page.evaluate(() => window.__seedEspState([
+      { id: "switch-screen__subpage_chevron", state: "ON", value: true },
+    ]));
+    assert(await toggle.isChecked(), "the editor matches the panel's setting");
+    await page.evaluate(() => window.__seedEspState([
+      { id: "switch-screen__subpage_chevron", state: "OFF", value: false },
+    ]));
+    assert(!(await toggle.isChecked()), "the editor reflects the panel turning chevrons off");
+    await badge.click();
+    await preview.locator(".sp-back-btn").waitFor({ state: "visible" });
+  } finally {
+    await context.close();
+  }
+}
+
+async function assertWeatherSubpageEditor(browser) {
+  const slug = "guition-esp32-p4-jc1060p470";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] = "weather.home;;;;;;weather";
+  nativeState.document.buttons[3] = "weather.home;Weather;;;indicator;;subpage;;subpage_kind=weather";
+  nativeState.document.subpages[3] = "B,1|weather.home::::::weather";
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await installRoutes(context, slug, { nativeState });
+  const page = await context.newPage();
+  await installFakeEventSource(page);
+  const modal = page.locator(".sp-settings-modal");
+  const weather = modal.locator('select[id$="-weather-display"]');
+  const detail = modal.locator('select[id$="-supporting-information"]');
+  async function edit(slot) {
+    await page.locator(`.sp-main [data-slot="${slot}"]`).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await weather.waitFor({ state: "attached" });
+    if (!await detail.isVisible()) await modal.getByRole("button", { name: "Card Settings", exact: true }).click();
+  }
+  async function chooseReading(slot) {
+    // Check the change handler in one browser task so an unrelated panel
+    // refresh between Playwright calls cannot replace the comparison nodes.
+    const writes = nativeState.puts.length;
+    const preview = await detail.evaluate((select, slot) => {
+      const selector = '.sp-main [data-slot="' + slot + '"]';
+      const siblings = [...document.querySelectorAll(".sp-main [data-slot]")].filter(el => !el.matches(selector));
+      select.value = "temperature_humidity";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      return { text: document.querySelector(selector).textContent, intact: siblings.length > 0 && siblings.every(el => el.isConnected) };
+    }, slot);
+    assert(preview.text.includes("21 °C / 65%"), "the draft shows both readings before Save");
+    assert(preview.intact, "only the edited card is redrawn");
+    assert.strictEqual(nativeState.puts.length, writes, "draft preview leaves panel storage untouched");
+  }
+  async function save() {
+    await modal.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
+  }
+  try {
+    await page.goto(`http://espcontrol.test/${slug}?events=1`);
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await seedNativeDocument(page, nativeState);
+    await edit(1);
+    const modes = await weather.locator("option").allTextContents();
+    const details = await detail.locator("option").allTextContents();
+    assert(details.includes("Temperature / Humidity"));
+    await chooseReading(1);
+    await save();
+    await edit(3);
+    assert.deepStrictEqual(await weather.locator("option").allTextContents(), modes);
+    assert.deepStrictEqual(await detail.locator("option").allTextContents(), details);
+    await chooseReading(3);
+    await save();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[3].includes("temperature_humidity"), "weather settings saved");
+    await page.reload();
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await seedNativeDocument(page, nativeState);
+    const folder = page.locator('.sp-main [data-slot="3"]');
+    assert((await folder.textContent()).includes("21 °C / 65%"));
+    await folder.locator(".sp-subpage-badge").click();
+    await page.waitForSelector(".sp-back-btn");
+    await edit(1);
+    assert.deepStrictEqual(await weather.locator("option").allTextContents(), modes);
+    assert.deepStrictEqual(await detail.locator("option").allTextContents(), details);
+    await chooseReading(1);
+    await save();
+    await waitForNativeState(nativeState, () => nativeState.document.subpages[3].includes("temperature_humidity"), "child weather settings saved");
+    await page.locator('.sp-back-btn .sp-back-hit').click();
+    await edit(3);
+    assert.strictEqual(await detail.inputValue(), "temperature_humidity");
+    await weather.selectOption("forecast");
+    const period = modal.locator('select[id$="-weather-period"]');
+    if (!await period.isVisible()) await modal.getByRole("button", { name: "Card Settings", exact: true }).click();
+    await period.selectOption("daily");
+    await save();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[3].includes("daily"), "forecast saved");
+    assert(!nativeState.document.buttons[3].includes("temperature_humidity"));
+    await folder.locator(".sp-subpage-badge").click();
+    await page.waitForSelector(".sp-back-btn");
+    assert((await page.locator('.sp-main [data-slot="1"]').textContent()).includes("21 °C / 65%"));
+    await page.locator('.sp-back-btn .sp-back-hit').click();
+    await edit(3);
+    await weather.selectOption("radar");
+    await modal.locator('input[id$="-entity"]').first().fill("camera.radar");
+    await save();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[3].includes("weather_radar"), "radar saved");
+    assert(nativeState.document.buttons[3].includes("subpage_kind"));
+    assert(nativeState.document.subpages[3].includes("temperature_humidity"));
+    await folder.locator(".sp-subpage-badge").click();
+    await page.waitForSelector(".sp-back-btn");
+  } finally { await context.close(); }
+}
+
 async function assertSensorSubpageEditor(browser) {
   const slug = "guition-esp32-p4-jc1060p470";
   const nativeState = nativeConfigState(slug);
@@ -9000,8 +9582,7 @@ async function assertSensorSubpageEditor(browser) {
   const modal = page.locator(".sp-settings-modal");
   const sensor = modal.locator('input[id$="-sensor"]');
   const cardSettings = modal.getByRole("button", { name: "Card Settings", exact: true });
-  const numeric = modal.getByRole("button", { name: "Numeric", exact: true });
-  const text = modal.getByRole("button", { name: "Text", exact: true });
+  const display = modal.locator('select[id$="-sensor-type"]');
   const unit = modal.getByLabel("Unit", { exact: true });
   const fields = slot => {
     const value = nativeState.document.buttons[slot];
@@ -9023,7 +9604,7 @@ async function assertSensorSubpageEditor(browser) {
     await edit(1);
     assert.strictEqual(await sensor.inputValue(), "input_number.power", "legacy helper is still selected");
     await cardSettings.click();
-    await modal.getByLabel("Label", { exact: true }).fill("Power");
+    await modal.locator("#sp-inp-label").fill("Power");
     await save();
     await waitForNativeState(nativeState, () => fields(1)[1] === "Power", "Sensor helper saved");
     assert.strictEqual(fields(1)[0], "input_number.power", "older firmware can still read the saved entity");
@@ -9033,7 +9614,7 @@ async function assertSensorSubpageEditor(browser) {
     await modal.locator('select[id$="-subpage-kind"]').selectOption("sensor");
     await cardSettings.click();
     await sensor.fill("binary_sensor.door");
-    await text.and(modal.locator(".active")).waitFor();
+    assert.strictEqual(await display.inputValue(), "text");
     assert(!(await unit.isVisible()), "automatic Text mode hides numeric formatting");
     await save();
     await waitForNativeState(nativeState, () => fields(3)[7] === "text", "binary sensor default saved");
@@ -9041,10 +9622,11 @@ async function assertSensorSubpageEditor(browser) {
 
     await edit(3);
     await cardSettings.click();
-    await numeric.click();
+    assert.deepStrictEqual(await display.locator("option").allTextContents(), ["Numeric", "Time", "Text", "Icon"]);
+    await display.selectOption("numeric");
     await unit.waitFor();
     await sensor.fill("binary_sensor.window");
-    await numeric.and(modal.locator(".active")).waitFor();
+    assert.strictEqual(await display.inputValue(), "numeric");
     await save();
     await waitForNativeState(nativeState, () => fields(3)[4] === "binary_sensor.window", "explicit Numeric mode saved");
     assert.strictEqual(fields(3)[0], "binary_sensor.window", "changing the sensor also updates the old entity field");
@@ -9820,7 +10402,7 @@ async function assertNestedPageEditor(browser, testCase) {
   const { slug } = testCase;
   const nativeState = { ...nativeConfigState(slug), documentVersions: [1,2], readDepth: 2, writeDepth: 2, durableVersion: 2,
     document: { deviceProfile: slug, buttons: {1:";Root;;;;;subpage"},
-      subpages: {1:"~B,1|G,,Child",33:"~B=Parent%20Page:ABCDEF,1|,light.leaf,Leaf"}, settings:{button_order:"1",future:"opaque 🌡️"} } };
+      subpages: {1:"~B,1,2|G,,Child|G,,Created",34:"~B",33:"~B=Parent%20Page:ABCDEF,1|,light.leaf,Leaf"}, settings:{button_order:"1",future:"opaque 🌡️"} } };
   const context = await browser.newContext({ viewport: testCase.viewport });
   await installRoutes(context, slug, { nativeState });
   const page = await context.newPage(); await installFakeEventSource(page);
@@ -9858,13 +10440,11 @@ async function assertNestedPageEditor(browser, testCase) {
     await page.locator('.sp-back-btn .sp-back-hit').click();
     await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Root");
     await page.locator('.sp-main .sp-empty-cell').first().click();
-    await page.getByRole("button", {name:"Subpage card type",exact:true}).click();
-    if (!await page.getByLabel("Label", {exact:true}).isVisible())
-      await page.getByRole("button", {name:"Card Settings",exact:true}).click();
-    await page.getByLabel("Label", {exact:true}).fill("Created");
-    await page.getByRole("button", {name:"Save",exact:true}).click();
+    await page.getByRole("button", {name:"Switch card type",exact:true}).waitFor();
+    assert.strictEqual(await page.getByRole("button", {name:"Subpage card type",exact:true}).count(), 0);
+    await page.keyboard.press("Escape");
     await page.waitForSelector('.sp-settings-overlay.sp-visible', {state:"detached"});
-    assert(nativeState.puts.length === 1 && Object.hasOwn(nativeState.document.subpages,34), "creating a child folder persists its explicit empty nested target");
+    assert.strictEqual(nativeState.puts.length, 0, "the picker preserves existing nested targets");
     await page.locator('.sp-main [data-slot="2"] .sp-subpage-badge').click();
     await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Created");
     await page.locator('.sp-main .sp-empty-cell').first().click();
@@ -9904,18 +10484,10 @@ async function assertNestedPageEditor(browser, testCase) {
       await page.locator(".sp-ctx-menu").getByText(action,{exact:true}).click();
     };
     const beforeTransfer = JSON.stringify(nativeState.document), putsBeforeTransfer = nativeState.puts.length;
-    nativeState.rejectNextStatus = 422;
     await contextAction(1,"Duplicate");
-    await page.waitForFunction(() => document.querySelector('.sp-banner.sp-error')?.textContent.includes("No transfer was applied"));
-    assert.strictEqual(JSON.stringify(nativeState.document),beforeTransfer,"rejected folder transfer changes neither server data nor the editor");
-    assert.strictEqual(await page.locator('.sp-main [data-slot="3"]').count(),0);
-    await contextAction(1,"Duplicate");
-    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="3"]')?.textContent.includes("Child"));
-    assert.strictEqual(nativeState.puts.length,putsBeforeTransfer+1,"retry duplicates the entire folder with one successful native PUT");
-    assert.strictEqual(nativeState.document.subpages[35],nativeState.document.subpages[33],"duplicate remaps the complete saved child page");
-    await contextAction(3,"Delete");
-    await waitForNativeState(nativeState,()=>!Object.hasOwn(nativeState.document.subpages,35),"whole duplicate subtree deleted");
-    await page.waitForSelector('.sp-main [data-slot="3"]',{state:"detached"});
+    await page.waitForFunction(() => document.querySelector('.sp-banner.sp-error')?.textContent.includes("home screen"));
+    assert.strictEqual(JSON.stringify(nativeState.document),beforeTransfer,"cannot create nested folders by duplicating");
+    assert.strictEqual(nativeState.puts.length,putsBeforeTransfer);
     const beforeCut = nativeState.puts.length, movedRaw = nativeState.document.subpages[33];
     await contextAction(1,"Cut");
     await page.waitForFunction(() => document.querySelector('.sp-main')?.getAttribute('aria-disabled') === "false");
@@ -9966,7 +10538,7 @@ async function assertNestedPageEditor(browser, testCase) {
     nativeState.document.buttons[1]=";Reconnected Root;;;;;subpage";
     await page.evaluate(() => {const source=window.__eventSources.at(-1);source.dispatch("error",{});source.dispatch("open",{});});
     await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Reconnected Root"));
-    console.log(`${slug}: nested graph load, creation/reload, parent Back, atomic copy/move/delete with rejected-save retry, versioned code round-trip and reconnect passed`);
+    console.log(`${slug}: existing nested graph load, editing/reload, parent Back, nested duplicate rejection and move home, versioned code round-trip and reconnect passed`);
   } catch(error) {
     fs.mkdirSync(FAILURE_DIR,{recursive:true});await page.screenshot({path:path.join(FAILURE_DIR,`nested-failure-${slug}.png`)});throw error;
   } finally { await context.close(); }
@@ -9996,35 +10568,31 @@ async function assertRetainedNativeCardTransfers(browser,testCase) {
     await page.waitForFunction(()=>document.querySelector('.sp-main')?.getAttribute('aria-disabled')==="false");
     await page.locator('.sp-main .sp-empty-cell').first().click({button:"right"});
     await page.locator('.sp-ctx-menu').getByText("Paste",{exact:true}).click();
-    await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="2"]')?.textContent.includes("Retained"));
-  };
-  const deleteCopy=async()=>{
-    await action(2,"Delete");await page.locator('.sp-main [data-slot="2"]').waitFor({state:"detached"});
-    assert(!Object.hasOwn(nativeState.document.subpages,34));
+    await page.waitForFunction(()=>document.querySelector('.sp-banner.sp-error')?.textContent.includes("home screen"));
   };
   try {
     await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`,{waitUntil:"domcontentloaded"});await enter();
     await action(slot,"Copy");await paste();
-    assert.strictEqual(nativeState.document.subpages[34],leaf,"copy preserves the retained folder subtree");
+    assert.strictEqual(nativeState.puts.length,0,"nested paste does not create a folder");
     assert.strictEqual(nativeState.document.subpages[child],leaf);
-    await deleteCopy();
-    await action(slot,"Duplicate");
+    await action(slot,"Cut");
+    await page.waitForFunction(()=>document.querySelector('.sp-main')?.getAttribute('aria-disabled')==="false");
+    await page.locator('.sp-back-btn .sp-back-hit').click();
+    await page.waitForFunction(()=>!document.querySelector('.sp-clockbar-subpage-title'));
+    await page.locator('.sp-main .sp-empty-cell').first().click({button:"right"});
+    await page.locator('.sp-ctx-menu').getByText("Paste",{exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="2"]')?.textContent.includes("Retained"));
-    assert.strictEqual(nativeState.document.subpages[34],leaf,"duplicate uses the displayed card identity");
-    await deleteCopy();
-    await action(slot,"Cut");await paste();
-    assert(!Object.hasOwn(nativeState.document.subpages,child),"move removes the old retained owner only when committed");
-    assert.strictEqual(nativeState.document.subpages[34],leaf);
-    await page.locator(`.sp-main [data-slot="${slot}"]`).waitFor({state:"detached"});
-    assert.strictEqual(nativeState.puts.length,5,"copy/duplicate cleanup and the move each commit atomically");
+    assert(!Object.hasOwn(nativeState.document.subpages,child),"moving a legacy folder home removes the old owner");
+    assert.strictEqual(nativeState.document.subpages[2],leaf);
+    assert.strictEqual(nativeState.puts.length,1);
     nativeState.document=structuredClone(initial);nativeState.generation+=1;
     await page.reload({waitUntil:"domcontentloaded"});await enter();
     await action(slot,"Delete");await page.locator(`.sp-main [data-slot="${slot}"]`).waitFor({state:"detached"});
     assert(!Object.hasOwn(nativeState.document.subpages,child),"delete removes the retained folder subtree");
     assert.strictEqual(nativeState.document.subpages[1].split("|")[1],tokens[0],"inactive raw sibling survives transfers");
     assert.strictEqual(nativeState.document.settings.future,initial.settings.future);
-    assert.strictEqual(nativeState.puts.length,6);
-    console.log(`${testCase.slug}: displayed retained card${slot} copy/duplicate/cut/delete and subtree preservation passed`);
+    assert.strictEqual(nativeState.puts.length,2);
+    console.log(`${testCase.slug}: displayed retained card${slot} nested paste rejection, move home and delete passed`);
   } catch(error) {
     fs.mkdirSync(FAILURE_DIR,{recursive:true});
     await page.screenshot({path:path.join(FAILURE_DIR,`retained-transfers-${testCase.slug}.png`)}).catch(()=>{});
@@ -10270,6 +10838,111 @@ async function assertNestedBackup(browser,testCase) {
   console.log(`${slug}: exact graph backup/restore/reload and reader-only, flat-native, legacy and older-editor protection passed`);
 }
 
+async function assertGpioRelaySettings(browser) {
+  const slug = "esp32-p4-86";
+  const factory = await browser.newContext({viewport: {width: 1280, height: 1000}});
+  try {
+    await installRoutes(factory, slug);
+    const page = await factory.newPage();
+    await page.addInitScript(() => { window.__ESPCONTROL_TEST_HOOKS__ = {}; });
+    await installFakeEventSource(page);
+    const missing = page.waitForResponse(response => response.url().endsWith("/api/v1/gpio-relays") && response.status() === 404);
+    await page.goto(`http://espcontrol.test/${slug}?events=1`);
+    await missing;
+    await page.getByRole("tab", {name: "System", exact: true}).click();
+    assert.equal(await page.getByText("GPIO Relays", {exact: true}).isVisible(), false);
+    assert.equal(await page.evaluate(() => window.__ESPCONTROL_TEST_HOOKS__.config.buttonTypeVisibleInPickerFor("gpio_relay", false)), false);
+  } finally { await factory.close(); }
+
+  const gpio = { info: {enabled: false, allowed_pins: [28, 30], controls:
+    [0, 1, 2].map(() => ({pin: -1, name: "", inverted: false}))}, posts: [], failSave: false };
+  const context = await browser.newContext({viewport: {width: 1280, height: 1000}});
+  const optedInSlug = "guition-esp32-p4-jc4880p443-v3";
+  await installRoutes(context, optedInSlug, {gpioRelayState: gpio});
+  const page = await context.newPage();
+  const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(() => { window.__ESPCONTROL_TEST_HOOKS__ = {}; });
+  await installFakeEventSource(page);
+  const available = () => page.evaluate(() => window.__ESPCONTROL_TEST_HOOKS__.config.buttonTypeVisibleInPickerFor("gpio_relay", false));
+  try {
+    await page.goto(`http://espcontrol.test/${optedInSlug}?events=1`);
+    await page.waitForSelector("#sp-app");
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await page.evaluate(events => window.__seedEspState(events), seededEvents());
+    await page.getByRole("tab", {name: "System", exact: true}).click();
+    const card = page.locator("#sp-device .card").filter({has: page.locator("#sp-gpio-enabled")});
+    const neighbour = page.locator("#sp-device .sp-config > .card.collapsed:visible").filter({hasNot: page.locator("#sp-gpio-enabled")}).last();
+    const headerMetrics = panel => panel.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      const header = el.querySelector(".card-header").getBoundingClientRect();
+      const title = el.querySelector("h3 button").getBoundingClientRect();
+      return [rect.height, header.height, header.top - rect.top, title.left - rect.left];
+    });
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({width, height: 1000});
+      assert.deepEqual(await headerMetrics(card), await headerMetrics(neighbour), "Collapsed GPIO matches System cards");
+      await card.locator(".card-header").click();
+      assert.deepEqual((await headerMetrics(card)).slice(1), (await headerMetrics(neighbour)).slice(1), "Opening GPIO keeps header spacing");
+      if (width === 375) await card.locator(".card-header").click();
+    }
+    await page.waitForFunction(() => !document.querySelector("#sp-gpio-enabled").disabled);
+    assert.equal(await available(), false, "GPIO cards are unavailable until explicitly configured and enabled");
+    assert.equal(await page.locator("#sp-gpio-enabled").isChecked(), false);
+    const save = page.getByRole("button", {name: "Save GPIO settings", exact: true});
+    assert.equal(await save.isVisible(), false);
+    await page.locator("#sp-gpio-enabled + .sp-toggle-track").click();
+    const name = page.locator("#sp-gpio-control-1-name");
+    const pin = page.locator("#sp-gpio-control-1-pin");
+    assert.ok(Math.abs((await name.boundingBox()).y - (await pin.boundingBox()).y) < 3);
+    for (const width of [375, 320]) {
+      await page.setViewportSize({width, height: 900});
+      assert.ok((await pin.boundingBox()).y > (await name.boundingBox()).y);
+      assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth));
+    }
+    await page.setViewportSize({width: 1280, height: 1000});
+    await save.click();
+    await card.getByRole("status").filter({hasText: "Assign a GPIO pin"}).waitFor();
+    assert.equal(gpio.posts.length, 0);
+    assert.deepEqual(await page.locator("#sp-gpio-control-1-pin option").evaluateAll(options => options.map(option => option.value)), ["-1", "28", "30"]);
+    await page.locator("#sp-gpio-control-1-pin").selectOption("30");
+    await page.locator("#sp-gpio-control-1-name").fill("Porch");
+    await page.locator("#sp-gpio-control-2-pin").selectOption("30");
+    assert.equal(await card.getByRole("status", {includeHidden: true}).textContent(), "");
+    await save.click();
+    await card.getByRole("status").filter({hasText: "only be assigned"}).waitFor();
+    assert.equal(gpio.posts.length, 0);
+    await page.locator("#sp-gpio-control-2-pin").selectOption("-1");
+    await page.locator("#sp-gpio-control-1-inverted + .sp-toggle-track").click();
+    await save.click();
+    await card.getByRole("status").filter({hasText: "Saved."}).waitFor();
+    assert.equal(await save.isVisible(), false);
+    assert.equal(gpio.posts.length, 1);
+    assert.deepEqual(gpio.posts[0].controls[0], {pin: 30, name: "Porch", inverted: true});
+    assert.equal(await available(), true);
+    await page.screenshot({path: "/tmp/gpio-relay-settings.png", fullPage: true});
+    await page.reload();
+    await page.waitForSelector("#sp-app");
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await page.evaluate(events => window.__seedEspState(events), seededEvents());
+    await page.getByRole("tab", {name: "System", exact: true}).click();
+    await card.locator(".card-header").click();
+    await page.waitForFunction(() => !document.querySelector("#sp-gpio-enabled").disabled);
+    assert.equal(await page.locator("#sp-gpio-control-1-pin").inputValue(), "30");
+    assert.equal(await page.locator("#sp-gpio-control-1-name").inputValue(), "Porch");
+    gpio.failSave = true;
+    await page.locator("#sp-gpio-enabled + .sp-toggle-track").click();
+    await save.click();
+    await card.getByRole("status").filter({hasText: "Could not"}).waitFor();
+    assert.equal(await available(), true, "Failed writes retain the last saved controls");
+    gpio.failSave = false;
+    await save.click();
+    await card.getByRole("status").filter({hasText: "Saved."}).waitFor();
+    assert.equal(await available(), false, "Disabling GPIO removes it from the card picker");
+    assert.deepEqual(errors, []);
+    console.log("GPIO relay browser checks passed: opt-in, pin requirement, duplicates, polarity, reload, failures and disable.");
+  } finally { await context.close(); }
+}
+
 async function assertClockBarSelectionDiscovery(browser) {
   const testCase = ACTIVE_CASES.find(item => item.slug === 'esp32-p4-86') || ACTIVE_CASES[0];
   for (const scenario of ['saved', 'legacy', 'empty']) {
@@ -10404,6 +11077,95 @@ async function assertClockBarBackupDiscovery(browser) {
       console.log('Clock bar backup ' + scenario + ' passed.');
     } finally { release(); await context.close(); }
   }
+}
+
+async function assertClockBarDate(browser, testCase) {
+  const clockBar = { layout: { version: 1, items: [] }, posts: [], preview: null, dateSupported: true, datePartsSupported: true };
+  const nativeState = nativeConfigState(testCase.slug);
+  const context = await browser.newContext({ viewport: testCase.viewport, timezoneId: "UTC" });
+  await installRoutes(context, testCase.slug, { clockBarState: clockBar, nativeState });
+  const page = await context.newPage();
+  await page.clock.install({ time: new Date("2026-12-18T07:55:00Z") });
+  await installFakeEventSource(page);
+  try {
+    await page.goto("http://espcontrol.test/" + testCase.slug + "?events=1", { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await seedNativeDocument(page, nativeState);
+    await page.evaluate(() => window.__seedEspState([
+      { id: "switch-screen__clock_bar", state: "ON", value: true },
+      { id: "select-screen__timezone", value: "Auto (Home Assistant)" },
+      { id: "text_sensor-screen__active_timezone", value: "America/Los_Angeles (GMT-8)" },
+    ]));
+    const topbar = page.locator(".sp-topbar.sp-clockbar-editable");
+    await topbar.press("Shift+F10");
+    await page.locator(".sp-clockbar-menu").getByRole("button", { name: "Add element", exact: true }).press("Enter");
+    const overlay = page.locator(".sp-settings-overlay.sp-visible");
+    const picker = overlay.getByRole("group", { name: "Clock Bar element type" });
+    const options = picker.getByRole("button");
+    const close = overlay.getByRole("button", { name: "Close settings" });
+    for (const viewport of [{ ...testCase.viewport, height: 500 }, { width: 390, height: 500 }]) {
+      await page.setViewportSize(viewport);
+      assert(await options.evaluateAll(rows => {
+        const bounds = rows.map(row => row.getBoundingClientRect());
+        return bounds.length > 1 && bounds.every((row, index) => row.height >= 44 && (!index ||
+          (row.left === bounds[0].left && row.width === bounds[0].width && row.top >= bounds[index - 1].bottom)));
+      }), "Clock Bar options form a single column of touch-sized rows");
+      const closeTop = (await close.boundingBox()).y;
+      await options.last().scrollIntoViewIfNeeded();
+      assert(await picker.evaluate(list => list.parentElement.scrollTop > 0), "the element list scrolls in a short viewport");
+      assert.equal((await close.boundingBox()).y, closeTop, "Close stays in place while the Clock Bar list scrolls");
+      assert.equal(await picker.locator(".sp-card-type-description").count(), 0);
+    }
+    await page.setViewportSize(testCase.viewport);
+    const dateOption = picker.getByRole("button", { name: "Date", exact: true });
+    assert(await dateOption.locator(".sp-card-type-icon").evaluate(icon =>
+      !["none", "normal", '""'].includes(getComputedStyle(icon, "::before").content)),
+    "the Date option renders its calendar icon");
+    await dateOption.click();
+    assert.equal(await overlay.locator("#sp-clockbar-entity").isVisible(), false);
+    await overlay.getByRole("button", { name: "Add element", exact: true }).click();
+    const date = topbar.getByRole("button", { name: "Date", exact: true });
+    await date.waitFor();
+    assert.equal(clockBar.layout.items[0].type, "date");
+    assert.equal(await date.innerText(), "17 Dec", "the preview follows the active panel timezone");
+    await page.clock.fastForward(5 * 60 * 1000 + 100);
+    const dateValue = date.locator(".sp-clockbar-value");
+    await page.waitForFunction(() => document.querySelector('[data-clockbar-item] .sp-clockbar-value')?.textContent === "18 Dec");
+    assert.equal(await dateValue.innerText(), "18 Dec", "Date rolls over at panel midnight without a Clock element");
+
+    clockBar.preview = { layout: JSON.stringify(clockBar.layout), screen_width: 480, readings: [{ width: 67, text: "19 Dec" }] };
+    await page.locator(".sp-topbar.sp-clockbar-live").waitFor({ timeout: 10000 });
+    assert.equal(await dateValue.innerText(), "19 Dec", "the live preview uses the date reported by the panel");
+
+    await date.click({ button: "right" });
+    await page.locator(".sp-clockbar-menu").getByRole("button", { name: "Edit Element", exact: true }).click();
+    const details = overlay.getByRole("group", { name: "Date details" });
+    const day = details.getByRole("checkbox", { name: "Day" });
+    const month = details.getByRole("checkbox", { name: "Month" });
+    const year = details.getByRole("checkbox", { name: "Year" });
+    assert(await day.isChecked() && await month.isChecked() && !await year.isChecked(), "Day and Month are shown by default");
+    await details.getByText("Month", { exact: true }).click();
+    await details.getByText("Day", { exact: true }).click();
+    await overlay.getByRole("button", { name: "Save", exact: true }).click();
+    await overlay.getByRole("alert").getByText("Choose at least one date detail.").waitFor();
+    await details.getByText("Day", { exact: true }).click();
+    await details.getByText("Year", { exact: true }).click();
+    const dayRow = day.locator("xpath=../..");
+    const yearRow = year.locator("xpath=../..");
+    const order = () => details.locator(".sp-light-tab-label").allTextContents();
+    await details.getByRole("button", { name: "Drag Year" }).dragTo(dayRow, { targetPosition: { x: 10, y: 2 } });
+    assert.deepEqual(await order(), ["Year", "Day", "Month"], "dragging the handle updates the draft order");
+    await yearRow.getByRole("button", { name: "Move Year down" }).press("Enter");
+    assert.deepEqual(await order(), ["Day", "Year", "Month"], "the arrow buttons support keyboard reordering");
+    await yearRow.getByRole("button", { name: "Move Year up" }).press("Enter");
+    assert.deepEqual(await order(), ["Year", "Day", "Month"]);
+    await overlay.getByRole("button", { name: "Save", exact: true }).click();
+    await overlay.waitFor({ state: "hidden" });
+    assert.deepEqual(clockBar.layout.items[0].dateParts, ["year", "day"]);
+    assert.equal(await dateValue.innerText(), "2026 18", "the preview shows the new order during the next live refresh");
+    clockBar.preview = { layout: JSON.stringify(clockBar.layout), screen_width: 480, readings: [{ width: 71, text: "2026 19" }] };
+    await page.waitForFunction(() => document.querySelector('[data-clockbar-item] .sp-clockbar-value')?.textContent === "2026 19");
+  } finally { await context.close(); }
 }
 
 async function assertClockBarLivePreview(browser, testCase) {
@@ -10607,6 +11369,8 @@ async function assertEditableClockBar(browser, testCase) {
     await page.mouse.click(blank.x, blank.y, {button: "right"});
     await action("Add element").click();
     await overlay.getByText("Add clock bar element", {exact: true}).waitFor();
+    assert.equal(await overlay.getByRole("button", { name: "Date", exact: true }).count(), 0,
+      "older editable firmware does not offer the Date element");
     await overlay.locator(".sp-settings-close").click();
     await overlay.waitFor({state: "hidden"});
     await existingItem.hover();
@@ -10637,7 +11401,7 @@ async function assertEditableClockBar(browser, testCase) {
     await overlay.getByText("Add clock bar element", { exact: true }).waitFor();
     assert.equal(await overlay.locator("#sp-clockbar-group,#sp-clockbar-source,#sp-clockbar-label,#sp-clockbar-icon").count(), 0);
     const typePicker = overlay.locator("#sp-clockbar-type-picker");
-    const typeLabels = await typePicker.getByRole("button").evaluateAll(tiles => tiles.map(tile => tile.getAttribute("aria-label")));
+    const typeLabels = await typePicker.getByRole("button").allTextContents();
     assert.deepEqual(typeLabels, [...typeLabels].sort((a, b) => a.localeCompare(b, "en")));
     const modal = overlay.locator(".sp-settings-modal");
     await page.setViewportSize({width:320, height:740});
@@ -11039,6 +11803,17 @@ async function assertEditableClockBar(browser, testCase) {
   const browser = await (process.env.ESPCONTROL_BROWSER_ENGINE === "webkit" ? webkit : chromium).launch();
   const acceptanceOnly = process.env.ESPCONTROL_BROWSER_ACCEPTANCE_ONLY === "1";
   try {
+    if (process.env.ESPCONTROL_ENTITY_PICKER_ONLY === "1") {
+      const testCase = ACTIVE_CASES.find(testCase => testCase.exerciseInteractions) || ACTIVE_CASES[0];
+      await assertEntityPickerSavesIds(browser, testCase);
+      await assertConfiguratorEfficiency(browser, testCase);
+      console.log("Entity picker saves IDs, displays entity and device names, and loads all pages automatically.");
+      return;
+    }
+    if (process.env.ESPCONTROL_GPIO_ONLY === "1") {
+      await assertGpioRelaySettings(browser);
+      return;
+    }
     if (process.env.ESPCONTROL_FIRMWARE_CHANNEL_ONLY === "1") {
       await assertFirmwareReleaseChannel(browser);
       return;
@@ -11078,6 +11853,7 @@ async function assertEditableClockBar(browser, testCase) {
       return;
     }
     if (process.env.ESPCONTROL_CLOCK_BAR_ONLY === "1") {
+      await assertClockBarDate(browser, ACTIVE_CASES[0]);
       for (const testCase of ACTIVE_CASES) {
         const context = await browser.newContext({ viewport: testCase.viewport });
         await installRoutes(context, testCase.slug);
@@ -11125,7 +11901,11 @@ async function assertEditableClockBar(browser, testCase) {
       await assertRainfallEditor(browser);
       return;
     }
+    if (process.env.ESPCONTROL_WEATHER_SUBPAGE_ONLY === "1") return await assertWeatherSubpageEditor(browser);
+    await assertGpioRelaySettings(browser);
+    await assertSubpageChevronSetting(browser);
     await assertSensorSubpageEditor(browser);
+    await assertWeatherSubpageEditor(browser);
     if (process.env.ESPCONTROL_SENSOR_SUBPAGE_ONLY === "1") return;
     await assertWindSensorEditor(browser);
     if (process.env.ESPCONTROL_WIND_ONLY === "1") return;
@@ -11195,6 +11975,7 @@ async function assertEditableClockBar(browser, testCase) {
     if (process.env.ESPCONTROL_SUBPAGE_BACK_ONLY === "1" || process.env.ESPCONTROL_CARD_NAMES_ONLY === "1") {
       for (const testCase of ACTIVE_CASES) {
         const nativeState = nativeConfigState(testCase.slug);
+        if (process.env.ESPCONTROL_CARD_NAMES_ONLY === "1") nativeState.document.subpages[3] = "B,1|switch.boost:Kitchen";
         const context = await browser.newContext({ viewport: testCase.viewport });
         await installRoutes(context, testCase.slug, { nativeState });
         const page = await context.newPage();
@@ -11244,7 +12025,11 @@ async function assertEditableClockBar(browser, testCase) {
       return;
     }
     const editorCase = ACTIVE_CASES.find(testCase => testCase.exerciseInteractions);
-    if (editorCase) await assertConfiguratorEfficiency(browser, editorCase);
+    if (editorCase) {
+      await assertConfiguratorEfficiency(browser, editorCase);
+      await assertEntityPickerSavesIds(browser, editorCase);
+      await assertClimateModalTabOrder(browser, editorCase);
+    }
     await assertAiLayoutAccessSettings(browser, ACTIVE_CASES[0]);
     await assertClockBarSelectionDiscovery(browser);
     await assertClockBarBackupDiscovery(browser);
@@ -11288,6 +12073,7 @@ async function assertEditableClockBar(browser, testCase) {
       await assertNestedWriterLimits(browser,testCase);
       await assertNestedDurableByteLimit(browser,testCase);
     }
+    await assertHomeAssistantArtworkWithoutEvents(browser);
     await assertHostedCompatibility(browser);
     await assertFirmwareReleaseChannel(browser);
     await assertFirmwareRetryFeedback(browser);

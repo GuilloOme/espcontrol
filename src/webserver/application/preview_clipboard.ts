@@ -22,7 +22,7 @@ import type { GridFeature } from "./grid";
 import type { NativePageTransfersFeature } from "./native_page_transfers";
 export interface PreviewClipboardDependencies {
     readonly nativeTransfers?: NativePageTransfersFeature;
-    readonly clockBar: Pick<ClockBarFeature, "layout" | "saveLayout" | "availableTypes">;
+    readonly clockBar: Pick<ClockBarFeature, "layout" | "saveLayout" | "availableTypes" | "supportsDateParts">;
     readonly configPersistence: ConfigPersistenceFeature;
     readonly document: Document;
     readonly layout: ApplicationLayoutState;
@@ -176,14 +176,14 @@ export function createPreviewClipboardFeature(
             throw cardTransferError("This controller does not support the " +
                 cardTransferTypeLabel(type) + " card type.");
         }
-        if (inSubpage && type === "subpage" && !dependencies.nativeTransfers?.available()) {
+        if (inSubpage && type === "subpage") {
             throw cardTransferError("Subpage cards cannot be placed inside another subpage.");
         }
         if (inSubpage && !buttonTypeRegistryValue(typeDef, "allowInSubpage", false)) {
             throw cardTransferError("The " + cardTransferTypeLabel(type) +
                 " card type cannot be placed inside a subpage.");
         }
-        if (type === "internal" ||
+        if (type === "internal" || type === "gpio_relay" ||
             (type === "action" && normalized.sensor === ACTION_CARD_LOCAL_ACTION) ||
             (type === "sensor" && normalized.sensor === SENSOR_CARD_LOCAL_SENSOR)) {
             warnings.local = true;
@@ -316,7 +316,7 @@ export function createPreviewClipboardFeature(
                 entry.subpageConfig = transfer.page_tree.configuration;
             }
             if (transfer.subpage) {
-                if (targetIsSubpage && !dependencies.nativeTransfers?.available()) {
+                if (targetIsSubpage) {
                     throw cardTransferError("Subpage cards can only be pasted onto the home screen.");
                 }
                 var parsed: any = EspControlModel.parseStructuredSubpageConfig(transfer.subpage);
@@ -705,6 +705,8 @@ export function createPreviewClipboardFeature(
             for (const item of incoming.items) {
                 if (!availableTypes.includes(item.type))
                     throw new Error("The code contains an element this device does not support.");
+                if (item.dateParts !== undefined && !dependencies.clockBar.supportsDateParts())
+                    throw new Error("Update the device firmware before pasting custom Clock Bar date details.");
                 const { id } = createClockBarElement(item.type, item.group, items);
                 items.push({ ...item, id });
             }

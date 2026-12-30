@@ -95,11 +95,14 @@ class PageWifiQrModalPort final : public PageModalPort {
     c.precision = std::string(store.field(*row, CardField::PRECISION));
     c.type = std::string(store.field(*row, CardField::TYPE));
     c.options = std::string(store.field(*row, CardField::OPTIONS));
-    if (!wifi_qr_build_payload(cfg_option_value(c.options, "ssid64"), cfg_option_value(c.options, "security"),
+    const auto security = cfg_option_value(c.options, "security");
+    if (!wifi_qr_build_payload(cfg_option_value(c.options, "ssid64"), security,
                                cfg_option_value(c.options, "pass64"),
                                cfg_option_token_present(c.options, "hidden"), &r->payload, &r->ssid,
                                &r->password))
       return fail();
+    if (security == "open")
+      r->password = wifi_qr_portal_password(cfg_option_value(c.options, "portal_pass64"));
     for (const auto& tab : wifi_qr_tabs(cfg_option_value(c.options, "wifi_tabs"))) {
       r->tabs[r->count++] = tab == "guest" ? Tab::GUEST : tab == "credentials" ? Tab::DETAILS : Tab::QR;
     }
@@ -133,7 +136,7 @@ class PageWifiQrModalPort final : public PageModalPort {
       auto* button = control_modal_create_flat_icon_button(
           r.tab_row, r.glyphs[static_cast<size_t>(tab)], r.environment.icon_font,
           theme_display_color(current_theme().surface_primary), LV_OPA_TRANSP);
-      if (!button || !lv_obj_add_event_cb(button, select_tab, LV_EVENT_CLICKED, &r.tab_parameters[i]))
+      if (!button || !lv_obj_add_event_cb(button, select_tab, LV_EVENT_PRESSED, &r.tab_parameters[i]))
         return false;
       r.buttons[static_cast<size_t>(tab)] = button;
       r.views[static_cast<size_t>(tab)] = view(r.panel);
@@ -177,7 +180,7 @@ class PageWifiQrModalPort final : public PageModalPort {
       for (auto* button : {r.on, r.off}) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(button, false);
       espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(r.group, true);
       control_modal_apply_pressed_fill(r.group);
-      if (!lv_obj_add_event_cb(r.group, guest_event, LV_EVENT_ALL, &r)) return false;
+      if (!lv_obj_add_event_cb(r.group, guest_event, LV_EVENT_PRESSED, &r)) return false;
       r.guest_bound = true;
       if (!guest_.bind(token, r.config.entity)) r.guest_bound = false;
     }
@@ -271,7 +274,6 @@ class PageWifiQrModalPort final : public PageModalPort {
     lv_obj_t *overlay{nullptr}, *panel{nullptr}, *back{nullptr}, *tab_row{nullptr}, *surface{nullptr},
         *error{nullptr}, *network_title{nullptr}, *network{nullptr}, *spacer{nullptr},
         *password_title{nullptr}, *password_label{nullptr}, *group{nullptr}, *on{nullptr}, *off{nullptr};
-    uint32_t pressed_connection{0};
     size_t count{0};
     Tab selected{Tab::QR};
     bool retired{false}, guest_bound{false};
@@ -299,11 +301,7 @@ class PageWifiQrModalPort final : public PageModalPort {
   static void guest_event(lv_event_t* event) {
     auto& r = *static_cast<Record*>(lv_event_get_user_data(event));
     if (r.retired || !r.guest_bound || !r.port.runtime_->interactive(r.token)) return;
-    const auto code = lv_event_get_code(event);
-    if (code == LV_EVENT_PRESSED)
-      r.pressed_connection = r.port.graph_.connection_generation();
-    else if (code == LV_EVENT_CLICKED)
-      r.port.guest_.queue(r.token, r.pressed_connection);
+    r.port.guest_.queue(r.token, r.port.graph_.connection_generation());
   }
   static void draw(lv_event_t* event) {
     auto& r = *static_cast<Record*>(lv_event_get_user_data(event));

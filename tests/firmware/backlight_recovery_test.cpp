@@ -4,6 +4,7 @@
 
 #include "backlight_fade.h"
 #include "display_mode_controller.h"
+#include "p4_dashboard_wake.h"
 
 #define CHECK(condition) do { if (!(condition)) { \
   std::fprintf(stderr, "Check failed at line %d: %s\n", __LINE__, #condition); \
@@ -32,11 +33,16 @@ struct Fixture {
     unsigned publications{0};
     unsigned saves{0};
     unsigned transition_length{0};
+    bool defer_output_write{false};
+    unsigned output_writes{0};
     void current_values_as_brightness(float *out) {
       *out = current_values.is_on() ? stored_level : 0.0f;
     }
     Light *get_output() { return this; }
-    void write_state(Light *state) { state->current_values_as_brightness(&physical_level); }
+    void write_state(Light *state) {
+      ++output_writes;
+      state->current_values_as_brightness(&physical_level);
+    }
     struct Call {
       Light &light;
       float target{0};
@@ -59,7 +65,7 @@ struct Fixture {
         if (save) ++light.saves;
         // Model the output after ESPHome finishes the requested transition.
         light.stored_level = target;
-        if (publish) light.write_state(&light);
+        if (publish && !light.defer_output_write) light.write_state(&light);
       }
     };
     Call make_call() { return Call{*this, remote_values.brightness, remote_values.on}; }
@@ -89,10 +95,24 @@ struct Fixture {
     // Extracted from backlight_apply_brightness, not a copy of its policy.
 #include "backlight_brightness_adapter.inc"
   }
+
+  void wake_at(float brightness) {
+    struct { float state; } schedule_wake_brightness{brightness};
+    float pct;
+#include "backlight_wake_brightness.inc"
+    apply_brightness(pct);
+  }
 };
 
 int main() {
   using namespace espcontrol;
+  // A temporary night wake must honour the full slider range, including 1–9%.
+  for (int pct = 1; pct <= 100; ++pct) {
+    Fixture fixture;
+    fixture.force_off();
+    fixture.wake_at(pct);
+    CHECK(fixture.display_backlight.physical_level == pct / 100.0f);
+  }
   // Both immediate scheduled sleep and automatic fade-to-black must publish
   // OFF once, preserve the remembered brightness, and publish ON on wake.
   for (bool fade_out : {false, true}) {
@@ -213,6 +233,40 @@ int main() {
       CHECK(light.writes == 3);
       CHECK(light.physical_level == 0.6f);
     }
+  }
+  // Waking a settled, dark S3 restores brightness immediately. Changes to
+  // the brightness of an already active display keep their usual fade.
+  {
+    Fixture fixture;
+    auto &controller = fixture.espcontrol_app.display();
+    auto &light = fixture.display_backlight;
+    controller.request(DisplayRequestSource::IDLE_TIMER, DisplayMode::DISPLAY_OFF);
+    CHECK(controller.complete_transition(controller.resolve()));
+    fixture.force_off();
+    controller.clear(DisplayRequestSource::IDLE_TIMER);
+    const auto wake = controller.resolve();
+    CHECK(controller.start_transition(wake, fixture.now_ms));
+    light.defer_output_write = true;
+    fixture.apply_brightness(80.0f);
+#ifdef ESPCONTROL_UI_PROFILE_GUITION_ESP32_S3_4848S040
+    CHECK(light.transition_length == 0);
+    CHECK(light.physical_level == 0.8f);
+#else
+    CHECK(light.transition_length == 400);
+    CHECK(light.physical_level == 0.0f);
+#endif
+#ifdef USE_ESP32_VARIANT_ESP32P4
+    const auto output_writes = light.output_writes;
+    p4_dashboard_wake().revealing = true;
+    fixture.apply_brightness(75.0f);
+    p4_dashboard_wake().revealing = false;
+    CHECK(light.transition_length == 0);
+    CHECK(light.output_writes == output_writes + 1);
+    CHECK(light.physical_level == 0.75f);
+#endif
+    CHECK(controller.complete_transition(wake));
+    fixture.apply_brightness(60.0f);
+    CHECK(light.transition_length == 400);
   }
   return EXIT_SUCCESS;
 }

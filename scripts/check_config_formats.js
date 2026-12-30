@@ -777,7 +777,7 @@ const sensorOptionSpecs = hooks.cardContractOptions("sensor");
 const sensorOptionByName = Object.fromEntries(sensorOptionSpecs.map((option) => [option.name, option]));
 assert.deepStrictEqual(
   Array.from(sensorOptionSpecs, (option) => option.name),
-  ["supporting_information", "large_numbers", "time_unit", "active_color", "threshold_colors", "color_rules", "state_labels", "state_input", "state_output", "state_input_2", "state_output_2"],
+  ["supporting_information", "large_numbers", "escaped_newlines", "time_unit", "active_color", "threshold_colors", "color_rules", "state_labels", "state_input", "state_output", "state_input_2", "state_output_2"],
   "sensor option specs preserve current option order"
 );
 assert.strictEqual(sensorOptionByName.threshold_colors.label, "Threshold colours");
@@ -1133,6 +1133,18 @@ assert.strictEqual(hooks.sensorTimeUnit(autoTimeSensor), "hours", "manual time u
 autoTimeSensor.precision = "";
 autoTimeSensor.options = hooks.normalizeSensorOptions(autoTimeSensor.options, autoTimeSensor.precision);
 assert.strictEqual(autoTimeSensor.options, "", "switching away from Time removes the time unit");
+
+const multilineSensor = hooks.parseButtonConfig(";;;;sensor.message;;sensor;text;escaped_newlines");
+assert.strictEqual(multilineSensor.options, "escaped_newlines", "text sensors preserve the escaped line break option");
+assertButtonRoundTrip(hooks, "text sensor with escaped line breaks", multilineSensor, false);
+assert.deepStrictEqual(Array.from(sensorOptionByName.escaped_newlines.supportedWhen.precision), ["text"]);
+for (const precision of ["", "0", "icon", "time"]) {
+  assert.strictEqual(
+    hooks.normalizeSensorOptions(multilineSensor.options, precision),
+    "",
+    `switching to sensor precision "${precision}" removes the escaped line break option`
+  );
+}
 
 const stateLabelSensor = hooks.parseButtonConfig(";;;;sensor.bin_level;;sensor;text;state_labels,state_input=high,state_output=Please%20empty,state_input_2=low,state_output_2=Full");
 assert.strictEqual(hooks.sensorStateLabelsEnabled(stateLabelSensor), true, "sensor text state labels enabled");
@@ -1657,6 +1669,13 @@ for (const [type, entity, sensor, unit, mode, otherOptions] of [
   ["lawn_mower", "lawn_mower.yard", "status", "", "off", ""],
   ["timer", "timer.office", "", "3", "finishes_at", ""],
   ["weather", "weather.home", "", "", "humidity", ""],
+  ["weather", "weather.home", "", "", "temperature_humidity", ""],
+  ["subpage", "weather.home", "indicator", "", "temperature_humidity", "subpage_kind=weather"],
+  ["subpage", "light.office", "indicator", "", "brightness", "subpage_kind=lights"],
+  ["subpage", "vacuum.office", "indicator", "", "battery", "subpage_kind=vacuum,battery_entity=sensor.battery"],
+  ["subpage", "cover.office", "indicator", "", "tilt", "subpage_kind=cover"],
+  ["subpage", "media_player.office", "indicator", "", "state", "subpage_kind=media"],
+  ["subpage", "camera.office", "indicator", "", "age", "subpage_kind=image,image_label,image_modal_refresh_mode=periodic"],
   ["media", "media_player.office", "position", "", "track_title", ""],
   ["image", "image.driveway", "", "", "image_age", "image_label"],
   ["fan_control", "fan.office", "", "", "preset", "fan_tabs=power"],
@@ -3310,6 +3329,17 @@ assertSubpageMigration(hooks, "legacy mixed subpage migration", "1,B,2,3,4|weath
   ],
 });
 
+const autoLabel = buttonShape({ entity: "switch.boost", label: "Auto" });
+assertButtonRoundTrip(hooks, "literal Auto label on home", autoLabel, false);
+assertSubpageRoundTrip(hooks, "literal Auto label with default icons", {
+  order: ["B", "1"],
+  buttons: [autoLabel],
+}, false);
+assertSubpageRoundTrip(hooks, "literal Auto label with a compact sibling", {
+  order: ["B", "1", "2"],
+  buttons: [autoLabel, buttonShape({ entity: "switch.fan", label: "Fan | Boost" })],
+}, true);
+
 assertSubpageRoundTrip(hooks, "normal subpage", {
   order: ["1", "B", "2"],
   buttons: [
@@ -3325,6 +3355,19 @@ assertSubpageRoundTrip(hooks, "numeric controls subpage", {
     buttonShape({ entity: "input_number.test_level", label: "Test", sensor: "input_number.set_value", unit: "2.5", type: "action" }),
   ],
 }, true);
+
+const mixedPage = {
+  order: ["B", "1", "2", "3"],
+  buttons: [
+    buttonShape({ entity: "switch.desk", label: "Desk" }),
+    buttonShape({ sensor: "sensor.office", label: "Room|A:B,C", type: "sensor", precision: "text", options: "escaped_newlines" }),
+    buttonShape({ entity: "weather.home", label: "Outside", type: "weather", options: "supporting_information=temperature_humidity" }),
+  ],
+};
+const mixedBefore = JSON.stringify(mixedPage);
+const mixedEncoded = assertSubpageRoundTrip(hooks, "mixed compact subpage with default icons", mixedPage, true);
+assert.strictEqual(JSON.stringify(mixedPage), mixedBefore, "choosing an encoding preserves the source cards");
+assert.strictEqual(hooks.serializeSubpageConfig(hooks.parseSubpageConfig(mixedEncoded)), mixedEncoded);
 
 const backOnlySubpageEncoded = assertSubpageRoundTrip(hooks, "back-only subpage", {
   order: ["B"],

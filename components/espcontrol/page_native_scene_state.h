@@ -52,7 +52,7 @@ public:
                        PageAlarmStateRuntime::Translate translate)
       : subscriptions(ha_read_coordinator(), SUBSCRIPTION_SCOPE),
         graph(dependencies, allocator, subscriptions, budget.ha, &observers),
-        media(allocator, media_transport),
+        media(allocator, media_transport, &subscriptions),
         forecasts(allocator, forecast_requests),
         local(allocator, local_provider, budget.local),
         relays(allocator, relay_provider, budget.cards, budget.keys),
@@ -174,7 +174,7 @@ public:
     (void)graph
         .revision(); // Synchronize only when the HA connection epoch changed.
     local.loop();
-    media.loop();
+    media.loop(&graph);
     fans.loop();
     percent.loop();
     number.loop();
@@ -184,7 +184,7 @@ public:
     access.loop();
     acknowledgements.loop();  // Advances the alarm state first.
     if (!stopped_)
-      forecasts.loop();
+      forecasts.loop(!ha_timing_fixture_active());
     running_ = false;
   }
   // Scene shutdown keeps backing storage alive until its application owner can

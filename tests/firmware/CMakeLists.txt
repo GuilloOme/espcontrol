@@ -6,6 +6,18 @@ include(CheckCXXSourceCompiles)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 configure_file(lvgl_flag_stubs.h lvgl_flag_stubs.h COPYONLY)
 
+add_executable(display_touch_samples_test display_touch_samples_test.cpp)
+target_compile_features(display_touch_samples_test PRIVATE cxx_std_17)
+target_compile_options(display_touch_samples_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_include_directories(display_touch_samples_test PRIVATE ../../components/espcontrol)
+add_test(NAME display_touch_samples_test COMMAND display_touch_samples_test)
+
+add_executable(interaction_trace_test interaction_trace_test.cpp)
+target_compile_features(interaction_trace_test PRIVATE cxx_std_17)
+target_compile_options(interaction_trace_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_include_directories(interaction_trace_test PRIVATE ../../components/espcontrol)
+add_test(NAME interaction_trace_test COMMAND interaction_trace_test)
+
 add_test(NAME navigation_touch_test COMMAND
   ${CMAKE_COMMAND} -E env "CXX=${CMAKE_CXX_COMPILER}"
   ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/navigation_touch_test.py)
@@ -281,6 +293,11 @@ add_executable(device_action_helpers_test ${CMAKE_CURRENT_BINARY_DIR}/device_act
 target_compile_features(device_action_helpers_test PRIVATE cxx_std_17)
 target_compile_options(device_action_helpers_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_include_directories(device_action_helpers_test PRIVATE stubs ../../components/espcontrol)
+if(ESPCONTROL_HAS_DOCUMENT_SANITIZERS)
+  target_compile_options(device_action_helpers_test PRIVATE
+    -fsanitize=address,undefined -fsanitize-address-use-after-scope -fno-omit-frame-pointer)
+  target_link_options(device_action_helpers_test PRIVATE -fsanitize=address,undefined)
+endif()
 add_test(NAME device_action_helpers_test COMMAND device_action_helpers_test)
 
 add_executable(page_timer_commands_test page_timer_commands_test.cpp
@@ -979,6 +996,12 @@ target_compile_options(media_volume_capability_test PRIVATE -Wall -Wextra -Werro
 target_include_directories(media_volume_capability_test PRIVATE ../../components/espcontrol)
 add_test(NAME media_volume_capability_test COMMAND media_volume_capability_test)
 
+add_executable(media_group_member_readings_test media_group_member_readings_test.cpp)
+target_compile_features(media_group_member_readings_test PRIVATE cxx_std_17)
+target_compile_options(media_group_member_readings_test PRIVATE -Wall -Wextra -Werror)
+target_include_directories(media_group_member_readings_test PRIVATE ../../components/espcontrol)
+add_test(NAME media_group_member_readings_test COMMAND media_group_member_readings_test)
+
 add_test(NAME media_power_override_test COMMAND
   ${CMAKE_COMMAND} -E env "CXX=${CMAKE_CXX_COMPILER}"
   ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/media_power_override_test.py)
@@ -1294,6 +1317,28 @@ target_compile_options(prepared_native_ha_subscription_index_test PRIVATE -Wall 
 target_include_directories(prepared_native_ha_subscription_index_test PRIVATE stubs ../../components/espcontrol)
 add_test(NAME prepared_native_ha_subscription_index_test COMMAND prepared_native_ha_subscription_index_test)
 
+# Keep the legacy SDK simulation alongside the pinned SDK transport test.
+set(ESPCONTROL_LEGACY_HA_VERSION_DIR "${CMAKE_CURRENT_BINARY_DIR}/owned_ha_version")
+if(ESPCONTROL_SDK_MAJOR GREATER 2026 OR
+   (ESPCONTROL_SDK_MAJOR EQUAL 2026 AND ESPCONTROL_SDK_MINOR GREATER_EQUAL 12))
+  set(ESPCONTROL_LEGACY_HA_VERSION_DIR "${CMAKE_CURRENT_BINARY_DIR}/owned_ha_legacy_version")
+  set(ESPCONTROL_SDK_MAJOR 2026)
+  set(ESPCONTROL_SDK_MINOR 11)
+  set(ESPCONTROL_SDK_PATCH 2)
+  configure_file(owned_ha_stubs/esphome/core/version.h.in
+    owned_ha_legacy_version/esphome/core/version.h @ONLY)
+
+  add_executable(home_assistant_transport_2026_12_test home_assistant_transport_2026_12_test.cpp
+    ../../components/espcontrol/home_assistant_transport_runtime.cpp
+    ../../components/espcontrol/native_ha_state_dispatch.cpp)
+  target_compile_features(home_assistant_transport_2026_12_test PRIVATE cxx_std_20)
+  target_compile_definitions(home_assistant_transport_2026_12_test PRIVATE USE_API_HOMEASSISTANT_STATES)
+  target_compile_options(home_assistant_transport_2026_12_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  target_include_directories(home_assistant_transport_2026_12_test PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/owned_ha_version owned_ha_stubs stubs ../../components/espcontrol)
+  add_test(NAME home_assistant_transport_2026_12_test COMMAND home_assistant_transport_2026_12_test)
+endif()
+
 add_executable(native_ha_index_transport_test native_ha_index_transport_test.cpp
   ../../components/espcontrol/home_assistant_transport_runtime.cpp
   ../../components/espcontrol/native_ha_state_dispatch.cpp)
@@ -1302,7 +1347,7 @@ target_compile_definitions(native_ha_index_transport_test PRIVATE USE_API_HOMEAS
   ESPCONTROL_UI_PROFILE_GUITION_ESP32_S3_4848S040)
 target_compile_options(native_ha_index_transport_test PRIVATE -Wall -Wextra -Werror -fno-rtti -UNDEBUG)
 target_include_directories(native_ha_index_transport_test PRIVATE
-  ${CMAKE_CURRENT_BINARY_DIR}/owned_ha_version owned_ha_stubs stubs ../../components/espcontrol)
+  ${ESPCONTROL_LEGACY_HA_VERSION_DIR} owned_ha_stubs stubs ../../components/espcontrol)
 add_test(NAME native_ha_index_transport_test COMMAND native_ha_index_transport_test)
 
 add_executable(home_assistant_transport_runtime_test home_assistant_transport_runtime_test.cpp
@@ -1311,7 +1356,7 @@ target_compile_features(home_assistant_transport_runtime_test PRIVATE cxx_std_17
 target_compile_definitions(home_assistant_transport_runtime_test PRIVATE USE_API_HOMEASSISTANT_STATES)
 target_compile_options(home_assistant_transport_runtime_test PRIVATE -Wall -Wextra -Werror -fno-rtti -UNDEBUG)
 target_include_directories(home_assistant_transport_runtime_test PRIVATE
-  ${CMAKE_CURRENT_BINARY_DIR}/owned_ha_version owned_ha_stubs stubs ../../components/espcontrol)
+  ${ESPCONTROL_LEGACY_HA_VERSION_DIR} owned_ha_stubs stubs ../../components/espcontrol)
 add_test(NAME home_assistant_transport_runtime_test COMMAND home_assistant_transport_runtime_test)
 add_test(NAME home_assistant_transport_sdk_guard_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/home_assistant_transport_sdk_guard_test.py
@@ -1706,6 +1751,12 @@ add_test(NAME weather_daily_requests_test COMMAND
 add_test(NAME photo_crossfade_test COMMAND
   ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/photo_crossfade_test.py)
 
+add_executable(photo_slideshow_progress_test photo_slideshow_progress_test.cpp)
+target_compile_features(photo_slideshow_progress_test PRIVATE cxx_std_17)
+target_compile_options(photo_slideshow_progress_test PRIVATE -Wall -Wextra -Werror)
+target_include_directories(photo_slideshow_progress_test PRIVATE ../../components/espcontrol)
+add_test(NAME photo_slideshow_progress_test COMMAND photo_slideshow_progress_test)
+
 add_test(NAME camera_screensaver_dimming_test COMMAND
   ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/camera_screensaver_dimming_test.py)
 
@@ -1879,10 +1930,11 @@ if(ESPCONTROL_LVGL_SOURCE_DIR)
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     $<$<COMPILE_LANGUAGE:C>:-Wno-unused-function>)
   target_compile_definitions(page_native_scene_test PRIVATE USE_LVGL LV_USE_QRCODE=1 ESPCONTROL_REAL_LVGL_TEST)
-  target_include_directories(page_native_scene_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+  target_include_directories(page_native_scene_test PRIVATE touch_stubs ${CMAKE_CURRENT_SOURCE_DIR}
     stubs/owned_artwork stubs ../../components/espcontrol ../../components/artwork_image)
   target_link_libraries(page_native_scene_test PRIVATE lvgl::lvgl)
   add_test(NAME page_native_scene_test COMMAND page_native_scene_test)
+  add_test(NAME page_native_light_sliders_test COMMAND page_native_scene_test --light-sliders)
   add_test(NAME page_native_nested_navigation_test COMMAND page_native_scene_test --nested)
   add_test(NAME page_native_subpage_card_modes_test COMMAND page_native_scene_test --subpage-card-modes)
   add_test(NAME page_native_scene_p4_capacity_test COMMAND page_native_scene_test --maximum-p4)
@@ -2284,6 +2336,12 @@ foreach(backup_target panel_graph_backup_test panel_backup_document_test)
   add_test(NAME ${backup_target} COMMAND ${backup_target})
 endforeach()
 
+add_executable(gpio_relays_test gpio_relays_test.cpp ../../components/espcontrol/gpio_relays.cpp)
+target_compile_features(gpio_relays_test PRIVATE cxx_std_17)
+target_compile_options(gpio_relays_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_include_directories(gpio_relays_test PRIVATE gpio_relay_stubs screensaver_pin_stubs ../../components/espcontrol)
+target_link_libraries(gpio_relays_test PRIVATE Threads::Threads)
+add_test(NAME gpio_relays_test COMMAND gpio_relays_test)
 add_executable(clock_bar_layout_test clock_bar_layout_test.cpp)
 target_compile_features(clock_bar_layout_test PRIVATE cxx_std_17)
 target_compile_options(clock_bar_layout_test PRIVATE -Wall -Wextra -Werror)

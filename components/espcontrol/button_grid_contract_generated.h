@@ -58,6 +58,7 @@ enum class CardTypeId : uint8_t {
   WIFI_QR_CARD,
   WEATHER_FORECAST,
   FLIGHTS,
+  GPIO_RELAY,
   UNKNOWN,
 };
 
@@ -176,6 +177,7 @@ inline CardTypeId card_type_id(const std::string &type) {
   if (type == "wifi_qr_card") return CardTypeId::WIFI_QR_CARD;
   if (type == "weather_forecast") return CardTypeId::WEATHER_FORECAST;
   if (type == "flights") return CardTypeId::FLIGHTS;
+  if (type == "gpio_relay") return CardTypeId::GPIO_RELAY;
   return CardTypeId::UNKNOWN;
 }
 
@@ -226,6 +228,7 @@ inline CardRuntimeSpec card_runtime_spec(CardTypeId type) {
     case CardTypeId::WIFI_QR_CARD: return {type, CardDriverId::WIFI_QR, static_cast<uint16_t>(CAPABILITY_SUBSCRIPTIONS | CAPABILITY_ACTIONS | CAPABILITY_MODAL | CAPABILITY_SUBPAGE)};
     case CardTypeId::WEATHER_FORECAST: return {type, CardDriverId::WEATHER, static_cast<uint16_t>(CAPABILITY_INFORMATION_ONLY | CAPABILITY_SUBSCRIPTIONS | CAPABILITY_ACTIONS | CAPABILITY_MODAL | CAPABILITY_RUNTIME_ALLOCATION | CAPABILITY_SUBPAGE)};
     case CardTypeId::FLIGHTS: return {type, CardDriverId::FLIGHTS, static_cast<uint16_t>(CAPABILITY_INFORMATION_ONLY | CAPABILITY_SUBSCRIPTIONS | CAPABILITY_RUNTIME_ALLOCATION | CAPABILITY_SUBPAGE)};
+    case CardTypeId::GPIO_RELAY: return {type, CardDriverId::INTERNAL, static_cast<uint16_t>(CAPABILITY_SUBSCRIPTIONS | CAPABILITY_ACTIONS | CAPABILITY_SUBPAGE)};
     default: return {};
   }
 }
@@ -324,6 +327,7 @@ constexpr const char *CARD_CONTRACT_OPTION_NAME_COVER_MODE = "cover_mode";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_COVER_POSITION = "cover_position";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_COVER_TABS = "cover_tabs";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_DATE_TIME_MODE = "date_time_mode";
+constexpr const char *CARD_CONTRACT_OPTION_NAME_ESCAPED_NEWLINES = "escaped_newlines";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_FAN_LIGHT_ENTITY = "fan_light_entity";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_FAN_TABS = "fan_tabs";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_GARAGE_MODE = "garage_mode";
@@ -359,6 +363,7 @@ constexpr const char *CARD_CONTRACT_OPTION_NAME_PLAYLIST_CONTENT_ID = "playlist_
 constexpr const char *CARD_CONTRACT_OPTION_NAME_PLAYLIST_CONTENT_TYPE = "playlist_content_type";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_PLAYLIST_PLAYER_LABEL = "playlist_player_label";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_PLAYLIST_PLAYER_SOURCE = "playlist_player_source";
+constexpr const char *CARD_CONTRACT_OPTION_NAME_PORTAL_PASS64 = "portal_pass64";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_POWER_ENTITY = "power_entity";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_PRESSURE_SOURCE = "pressure_source";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_RAINFALL_SOURCE = "rainfall_source";
@@ -388,8 +393,10 @@ constexpr const char *CARD_CONTRACT_OPTION_NAME_TITLE_SOURCE = "title_source";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_VACUUM_MODE = "vacuum_mode";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_VOLUME_MAX = "volume_max";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_WEATHER_MODE = "weather_mode";
+constexpr const char *CARD_CONTRACT_OPTION_NAME_WEATHER_RADAR = "weather_radar";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_WEBHOOK_HEADERS = "webhook_headers";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_WIFI_TABS = "wifi_tabs";
+constexpr const char *CARD_CONTRACT_OPTION_NAME_WIND_ARROW = "wind_arrow";
 constexpr const char *CARD_CONTRACT_OPTION_NAME_WIND_SOURCE = "wind_source";
 constexpr const char *CARD_CONTRACT_GARAGE_LABEL_DISPLAY_DEFAULT = "label";
 constexpr const char *CARD_CONTRACT_GATE_LABEL_DISPLAY_DEFAULT = "label";
@@ -642,6 +649,7 @@ inline const char *card_contract_card_label(const std::string &type) {
   if (type == "wifi_qr_card") return "QR Card";
   if (type == "weather_forecast") return "Weather Forecast";
   if (type == "flights") return "Flights";
+  if (type == "gpio_relay") return "GPIO Relay";
   return type.empty() ? "Switch" : type.c_str();
 }
 
@@ -691,6 +699,7 @@ inline bool card_contract_allow_in_subpage(const std::string &type) {
   if (type == "wifi_qr_card") return true;
   if (type == "weather_forecast") return true;
   if (type == "flights") return true;
+  if (type == "gpio_relay") return true;
   return false;
 }
 
@@ -740,6 +749,7 @@ inline const char *card_contract_default_icon_name(const std::string &type) {
   if (type == "wifi_qr_card") return "Auto";
   if (type == "weather_forecast") return "Auto";
   if (type == "flights") return "Travel";
+  if (type == "gpio_relay") return "Lightbulb Outline";
   return "Auto";
 }
 
@@ -789,6 +799,7 @@ inline const char *card_contract_default_icon_on_name(const std::string &type) {
   if (type == "wifi_qr_card") return "Auto";
   if (type == "weather_forecast") return "Auto";
   if (type == "flights") return "Auto";
+  if (type == "gpio_relay") return "Lightbulb";
   return "Auto";
 }
 
@@ -865,6 +876,7 @@ inline const char *card_contract_subpage_type_code(const std::string &type) {
   if (type == "internal") return "I";
   if (type == "subpage") return "G";
   if (type == "flights") return "FL";
+  if (type == "gpio_relay") return "GR";
   return type.c_str();
 }
 
@@ -910,6 +922,7 @@ inline std::string card_contract_subpage_type_from_code(const std::string &code)
   if (code == "I") return "internal";
   if (code == "G") return "subpage";
   if (code == "FL") return "flights";
+  if (code == "GR") return "gpio_relay";
   return code;
 }
 
@@ -955,6 +968,7 @@ inline std::string_view card_contract_subpage_code_view(std::string_view type) {
   if (type == "internal") return "I";
   if (type == "subpage") return "G";
   if (type == "flights") return "FL";
+  if (type == "gpio_relay") return "GR";
   return type;
 }
 
@@ -1000,5 +1014,6 @@ inline std::string_view card_contract_subpage_type_view(std::string_view code) {
   if (code == "I") return "internal";
   if (code == "G") return "subpage";
   if (code == "FL") return "flights";
+  if (code == "GR") return "gpio_relay";
   return code;
 }

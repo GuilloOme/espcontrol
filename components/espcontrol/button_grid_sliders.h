@@ -9,6 +9,8 @@
 #include "media_volume_modal_lifetime.h"
 
 #include "button_grid_slider_geometry.h"
+#include "modal_level_slider.h"
+#include "light_slider_feedback.h"
 #include "button_grid_slider_contrast.h"
 #include "clock_bar.h"
 #include "media_volume_capability.h"
@@ -273,8 +275,11 @@ struct LightControlCtx {
   bool on = false;
   bool color_modes_known = false;
   bool rgb_color_supported = true;
-  bool updating_slider = false;
-  bool updating_temp_slider = false;
+  uint32_t brightness_released = 0;
+  uint32_t temperature_released = 0;
+  bool brightness_pending = false;
+  bool temperature_pending = false;
+  bool has_reported_kelvin = false;
   bool dragging_slider = false;
   bool dragging_temp_slider = false;
 };
@@ -326,12 +331,8 @@ struct LightControlModalUi {
   lv_obj_t *power_on_btn = nullptr;
   lv_obj_t *power_off_btn = nullptr;
   ControlModalBinaryToggle power_toggle;
-  lv_obj_t *slider = nullptr;
-  lv_obj_t *slider_fill = nullptr;
-  lv_obj_t *slider_handle = nullptr;
-  lv_obj_t *temp_slider = nullptr;
-  lv_obj_t *temp_slider_fill = nullptr;
-  lv_obj_t *temp_slider_handle = nullptr;
+  espcontrol::ModalLevelSlider slider;
+  espcontrol::ModalLevelSlider temp_slider;
   lv_obj_t *color_grid = nullptr;
   LightControlCtx *active = nullptr;
   LightControlTab tab = LightControlTab::POWER;
@@ -414,10 +415,6 @@ inline lv_obj_t *light_control_tab_button(LightControlModalUi &ui, LightControlT
   return nullptr;
 }
 
-inline void light_control_update_slider_handle(lv_obj_t *slider, lv_obj_t *handle, int pct);
-inline void light_control_update_slider_fill(lv_obj_t *slider, lv_obj_t *fill,
-                                             lv_obj_t *handle, int pct,
-                                             lv_color_t fill_color);
 inline void light_control_rebuild_color_grid(LightControlCtx *ctx);
 
 inline std::string light_control_title(LightControlCtx *ctx) {
@@ -457,16 +454,7 @@ inline int light_control_display_pct(LightControlCtx *ctx) {
 inline void light_control_set_modal_value(LightControlCtx *ctx, int pct) {
   LightControlModalUi &ui = light_control_modal_ui();
   if (!light_modal_context_current(ctx) || ui.active != ctx) return;
-  if (ctx->dragging_slider) return;
-  pct = slider_clamp_pct(pct);
-  if (ui.slider) {
-    ctx->updating_slider = true;
-    lv_slider_set_value(ui.slider, pct, LV_ANIM_OFF);
-    ctx->updating_slider = false;
-  }
-  light_control_update_slider_fill(
-    ui.slider, ui.slider_fill, ui.slider_handle, pct, lv_color_hex(ctx->accent_color));
-  light_control_update_slider_handle(ui.slider, ui.slider_handle, pct);
+  if (!ctx->dragging_slider && !ctx->brightness_pending) ui.slider.set(slider_clamp_pct(pct));
 }
 
 inline void light_control_apply_modal_power(LightControlCtx *ctx) {
@@ -515,36 +503,78 @@ inline int light_control_kelvin_to_pct(LightControlCtx *ctx, int kelvin) {
   return 100 - ((kelvin - ctx->kelvin_min) * 100 / (ctx->kelvin_max - ctx->kelvin_min));
 }
 
-inline int light_control_kelvin_to_command_pct(LightControlCtx *ctx, int kelvin) {
-  if (!ctx || ctx->kelvin_max <= ctx->kelvin_min) return 50;
-  if (kelvin < ctx->kelvin_min) kelvin = ctx->kelvin_min;
-  if (kelvin > ctx->kelvin_max) kelvin = ctx->kelvin_max;
-  return (kelvin - ctx->kelvin_min) * 100 / (ctx->kelvin_max - ctx->kelvin_min);
-}
-
 inline int light_control_pct_to_kelvin(LightControlCtx *ctx, int pct) {
   if (!ctx || ctx->kelvin_max <= ctx->kelvin_min) return 3500;
   pct = slider_clamp_pct(pct);
   return ctx->kelvin_min + (100 - pct) * (ctx->kelvin_max - ctx->kelvin_min) / 100;
 }
 
+inline void light_control_temperature_color(LightControlCtx *ctx, int kelvin) {
+  auto *track = light_control_modal_ui().temp_slider.track;
+  if (!track) return;
+  const auto color = kelvin_to_fill_color(kelvin, ctx->kelvin_min, ctx->kelvin_max);
+  if (!lv_color_eq(lv_obj_get_style_bg_color(track, LV_PART_INDICATOR), color))
+    lv_obj_set_style_bg_color(track, color, LV_PART_INDICATOR);
+}
+
 inline void light_control_set_temp_modal_value(LightControlCtx *ctx, int kelvin) {
   LightControlModalUi &ui = light_control_modal_ui();
   if (!light_modal_context_current(ctx) || ui.active != ctx) return;
-  if (ctx->dragging_temp_slider) return;
-  if (kelvin < ctx->kelvin_min) kelvin = ctx->kelvin_min;
-  if (kelvin > ctx->kelvin_max) kelvin = ctx->kelvin_max;
-  if (ui.temp_slider) {
-    ctx->updating_temp_slider = true;
-    lv_slider_set_value(ui.temp_slider, light_control_kelvin_to_pct(ctx, kelvin), LV_ANIM_OFF);
-    ctx->updating_temp_slider = false;
+  if (ctx->dragging_temp_slider || ctx->temperature_pending) return;
+  ui.temp_slider.set(light_control_kelvin_to_pct(ctx, kelvin));
+  light_control_temperature_color(ctx, kelvin);
+}
+
+inline void light_control_refresh_sliders(LightControlCtx *ctx) {
+  if (light_control_modal_ui().active != ctx) return;
+  const auto now = lv_tick_get();
+  if (ctx->brightness_pending && !espcontrol::light_slider_settling(now, ctx->brightness_released)) {
+    ctx->brightness_pending = false;
+    light_control_set_modal_value(ctx, light_control_display_pct(ctx));
   }
-  lv_color_t fill_color = kelvin_to_fill_color(kelvin, ctx->kelvin_min, ctx->kelvin_max);
-  light_control_update_slider_fill(
-    ui.temp_slider, ui.temp_slider_fill, ui.temp_slider_handle,
-    light_control_kelvin_to_pct(ctx, kelvin), fill_color);
-  light_control_update_slider_handle(
-    ui.temp_slider, ui.temp_slider_handle, light_control_kelvin_to_pct(ctx, kelvin));
+  if (ctx->temperature_pending && !espcontrol::light_slider_settling(now, ctx->temperature_released)) {
+    ctx->temperature_pending = false;
+    light_control_set_temp_modal_value(ctx, ctx->current_kelvin);
+  }
+}
+
+inline void light_control_slider_input(lv_event_t *event) {
+  const auto code = lv_event_get_code(event);
+  if (!espcontrol::ModalLevelSlider::input_event(code)) return;
+  auto &ui = light_control_modal_ui();
+  auto &slider = *static_cast<espcontrol::ModalLevelSlider *>(lv_event_get_user_data(event));
+  auto *ctx = ui.active;
+  if (slider.track != lv_event_get_target(event) || !light_modal_action_allowed(ctx)) return;
+  const bool temperature = &slider == &ui.temp_slider;
+  bool &dragging = temperature ? ctx->dragging_temp_slider : ctx->dragging_slider;
+  bool &pending = temperature ? ctx->temperature_pending : ctx->brightness_pending;
+  auto restore = [&] {
+    dragging = pending = false;
+    if (temperature) light_control_set_temp_modal_value(ctx, ctx->current_kelvin);
+    else light_control_set_modal_value(ctx, light_control_display_pct(ctx));
+  };
+  if (code == LV_EVENT_PRESS_LOST || code == LV_EVENT_INDEV_RESET || !ctx->available) {
+    if (dragging) restore();
+    return;
+  }
+  if (!slider.update(event, dragging)) return;
+  pending = false;
+  const int pct = slider.percent();
+  if (temperature) light_control_temperature_color(ctx, light_control_pct_to_kelvin(ctx, pct));
+  if (code != LV_EVENT_RELEASED) return;
+
+  pending = true;
+  (temperature ? ctx->temperature_released : ctx->brightness_released) = lv_tick_get();
+  const bool sent = temperature
+    ? send_light_temp_action(ctx->entity_id, 100 - pct, ctx->kelvin_min, ctx->kelvin_max)
+    : send_slider_action(ctx->entity_id, pct);
+  if (ui.active != ctx || !light_modal_context_current(ctx)) return;
+  if (!sent) {
+    restore();
+  } else if (temperature && !ctx->has_reported_kelvin) {
+    // Home Assistant can convert Kelvin to RGB without ever reporting a temperature.
+    ctx->current_kelvin = light_control_pct_to_kelvin(ctx, pct);
+  }
 }
 
 inline void light_control_style_tab(lv_obj_t *btn, bool active, uint32_t accent_color) {
@@ -597,13 +627,13 @@ inline void light_control_apply_tab_visibility() {
     if (show_power) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.power_group, false);
     else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.power_group, true);
   }
-  if (ui.slider) {
-    if (show_brightness) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.slider, false);
-    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.slider, true);
+  if (ui.slider.track) {
+    if (show_brightness) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.slider.track, false);
+    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.slider.track, true);
   }
-  if (ui.temp_slider) {
-    if (show_temperature) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.temp_slider, false);
-    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.temp_slider, true);
+  if (ui.temp_slider.track) {
+    if (show_temperature) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.temp_slider.track, false);
+    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.temp_slider.track, true);
   }
   if (ui.color_grid) {
     if (show_color) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.color_grid, false);
@@ -651,151 +681,14 @@ inline lv_obj_t *light_control_create_tab_button(lv_obj_t *parent, const char *i
     ui.tab = tab;
     light_control_apply_tab_visibility();
     light_control_layout_modal(ui.active);
-  }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(tab)));
+  }, LV_EVENT_PRESSED, reinterpret_cast<void *>(static_cast<uintptr_t>(tab)));
   return btn;
-}
-
-inline lv_obj_t *light_control_create_slider_handle(lv_obj_t *slider) {
-  if (!slider) return nullptr;
-  lv_obj_t *handle = lv_obj_create(slider);
-  if (!handle) return nullptr;
-  lv_obj_set_size(handle, 0, 0);
-  theme_set_primary_foreground_fill(handle);
-  lv_obj_set_style_bg_color(handle, lv_color_hex(current_theme().text_primary), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(handle, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(handle, 0, LV_PART_MAIN);
-  lv_obj_set_style_shadow_width(handle, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(handle, 0, LV_PART_MAIN);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(handle, false);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(handle, false);
-  return handle;
-}
-
-inline lv_coord_t light_control_slider_handle_inset(lv_obj_t *slider) {
-  if (!slider) return 18;
-  lv_coord_t inset = lv_obj_get_style_radius(slider, LV_PART_MAIN) * 3 / 4;
-  if (inset < 16) inset = 16;
-  if (inset > 28) inset = 28;
-  return inset;
-}
-
-inline lv_coord_t light_control_slider_handle_height(lv_obj_t *slider) {
-  if (!slider) return 6;
-  lv_coord_t height = lv_obj_get_height(slider);
-  lv_coord_t handle_h = height / 70;
-  if (handle_h < 5) handle_h = 5;
-  if (handle_h > 8) handle_h = 8;
-  return handle_h;
-}
-
-inline lv_coord_t light_control_slider_fill_height(lv_obj_t *slider, int pct) {
-  if (!slider) return 0;
-  lv_coord_t height = lv_obj_get_height(slider);
-  if (height <= 0) return 0;
-  lv_coord_t fill_h = (lv_coord_t)((int32_t) height * slider_clamp_pct(pct) / 100);
-  lv_coord_t min_handle_cap = light_control_slider_handle_inset(slider) * 2 +
-    light_control_slider_handle_height(slider);
-  if (fill_h < min_handle_cap) fill_h = min_handle_cap;
-  if (fill_h > height) fill_h = height;
-  return fill_h;
-}
-
-inline lv_obj_t *light_control_create_slider_fill(lv_obj_t *slider, lv_color_t fill_color) {
-  if (!slider) return nullptr;
-  lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_INDICATOR);
-  lv_obj_t *fill = lv_obj_create(slider);
-  if (!fill) return nullptr;
-  lv_obj_set_size(fill, 0, 0);
-  theme_set_content_background(fill);
-  lv_obj_set_style_bg_color(fill, fill_color, LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(fill, 0, LV_PART_MAIN);
-  lv_obj_set_style_shadow_width(fill, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(fill, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(fill, 0, LV_PART_MAIN);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(fill, false);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(fill, false);
-  return fill;
-}
-
-inline void light_control_update_slider_fill(lv_obj_t *slider, lv_obj_t *fill,
-                                             lv_obj_t *handle, int pct,
-                                             lv_color_t fill_color) {
-  if (!slider || !fill) return;
-  lv_coord_t height = lv_obj_get_height(slider);
-  lv_coord_t width = lv_obj_get_width(slider);
-  if (height <= 0 || width <= 0) return;
-  pct = slider_clamp_pct(pct);
-  theme_set_content_background(fill);
-  lv_obj_set_style_bg_color(fill, fill_color, LV_PART_MAIN);
-  lv_coord_t fill_h = light_control_slider_fill_height(slider, pct);
-  lv_obj_set_size(fill, width, fill_h);
-  lv_obj_set_style_radius(fill, 0, LV_PART_MAIN);
-  lv_obj_align(fill, LV_ALIGN_BOTTOM_MID, 0, 0);
-  lv_obj_move_foreground(fill);
-  if (handle) lv_obj_move_foreground(handle);
-}
-
-inline void light_control_update_slider_handle(lv_obj_t *slider, lv_obj_t *handle, int pct) {
-  if (!slider || !handle) return;
-  lv_coord_t width = lv_obj_get_width(slider);
-  lv_coord_t height = lv_obj_get_height(slider);
-  if (width <= 0 || height <= 0) return;
-  lv_coord_t handle_w = width * 3 / 5;
-  if (handle_w < 20) handle_w = 20;
-  if (handle_w > width - 12) handle_w = width - 12;
-  if (handle_w < 8) handle_w = 8;
-  lv_coord_t handle_h = light_control_slider_handle_height(slider);
-  lv_coord_t inset = light_control_slider_handle_inset(slider);
-  lv_coord_t fill_h = light_control_slider_fill_height(slider, pct);
-  lv_coord_t y = height - fill_h + inset;
-  if (y < inset) y = inset;
-  if (y > height - inset - handle_h) y = height - inset - handle_h;
-  if (y > height - handle_h) y = height - handle_h;
-  lv_obj_set_size(handle, handle_w, handle_h);
-  lv_obj_set_style_radius(handle, handle_h / 2, LV_PART_MAIN);
-  lv_obj_align(handle, LV_ALIGN_TOP_MID, 0, y);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(handle, false);
-  lv_obj_move_foreground(handle);
-}
-
-inline void light_control_layout_slider(lv_obj_t *slider, lv_coord_t width,
-                                        lv_coord_t height, lv_coord_t center_y,
-                                        int width_compensation_percent) {
-  if (!slider) return;
-  lv_obj_set_size(slider, width, height);
-  apply_width_compensation(slider, width_compensation_percent);
-  lv_obj_align(slider, LV_ALIGN_CENTER, 0, center_y);
-  lv_coord_t slider_radius = width / 5;
-  if (slider_radius < 18) slider_radius = 18;
-  if (slider_radius > 34) slider_radius = 34;
-  lv_obj_set_style_radius(slider, slider_radius, LV_PART_MAIN);
-  lv_obj_set_style_clip_corner(slider, true, LV_PART_MAIN);
-  lv_obj_set_style_radius(slider, 0, LV_PART_INDICATOR);
-  lv_obj_set_style_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_height(slider, 0, LV_PART_KNOB);
-}
-
-inline void light_control_style_slider(lv_obj_t *slider, uint32_t accent_color) {
-  if (!slider) return;
-  lv_slider_set_range(slider, 0, 100);
-  lv_obj_set_style_bg_color(slider, lv_color_hex(theme_display_color(current_theme().surface_primary)), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(slider, lv_color_hex(accent_color), LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_KNOB);
-  lv_obj_set_style_border_width(slider, 0, LV_PART_MAIN);
-  lv_obj_set_style_border_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_shadow_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_outline_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_pad_all(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_height(slider, 0, LV_PART_KNOB);
 }
 
 inline void light_control_toggle_modal_power() {
   LightControlModalUi &ui = light_control_modal_ui();
   if (!light_modal_action_allowed(ui.active) || !ui.active->available) return;
+  ui.active->brightness_pending = false;
   bool turn_on = !ui.active->on;
   ui.active->on = turn_on;
   light_control_apply_card_visual(ui.active);
@@ -914,23 +807,10 @@ inline void light_control_layout_modal(LightControlCtx *ctx) {
     ui.power_group, ui.power_on_btn, ui.power_off_btn, slider_w, slider_h,
     content_center_y, ctx->width_compensation_percent);
   light_control_apply_modal_power(ctx);
-  light_control_layout_slider(
-    ui.slider, slider_w, slider_h, content_center_y, ctx->width_compensation_percent);
-  lv_obj_update_layout(ui.panel);
-  int display_pct = light_control_display_pct(ctx);
-  light_control_update_slider_fill(
-    ui.slider, ui.slider_fill, ui.slider_handle, display_pct,
-    lv_color_hex(ctx->accent_color));
-  light_control_update_slider_handle(ui.slider, ui.slider_handle, display_pct);
-  light_control_layout_slider(
-    ui.temp_slider, slider_w, slider_h, content_center_y, ctx->width_compensation_percent);
-  lv_obj_update_layout(ui.panel);
-  light_control_update_slider_fill(
-    ui.temp_slider, ui.temp_slider_fill, ui.temp_slider_handle,
-    light_control_kelvin_to_pct(ctx, ctx->current_kelvin),
-    kelvin_to_fill_color(ctx->current_kelvin, ctx->kelvin_min, ctx->kelvin_max));
-  light_control_update_slider_handle(
-    ui.temp_slider, ui.temp_slider_handle, light_control_kelvin_to_pct(ctx, ctx->current_kelvin));
+  for (auto *slider : {&ui.slider, &ui.temp_slider}) {
+    slider->layout(slider_w, slider_h, content_center_y);
+    if (slider->track) apply_width_compensation(slider->track, ctx->width_compensation_percent);
+  }
   if (ui.color_grid) {
     lv_coord_t grid_side = layout.panel_w - layout.inset * 3;
     lv_coord_t color_safe_top = content.top;
@@ -1029,99 +909,11 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   control_modal_setup_binary_toggle(
     ui.power_group, ui.power_on_btn, ui.power_off_btn, &ui.power_toggle);
 
-  ui.slider = lv_slider_create(ui.panel);
-  light_control_style_slider(ui.slider, ctx->accent_color);
-  lv_slider_set_value(ui.slider, slider_clamp_pct(ctx->current_pct), LV_ANIM_OFF);
-  ui.slider_fill = light_control_create_slider_fill(ui.slider, lv_color_hex(ctx->accent_color));
-  ui.slider_handle = light_control_create_slider_handle(ui.slider);
-  lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_slider = true;
-  }, LV_EVENT_PRESSED, nullptr);
-  lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (!ui.active || ui.active->updating_slider) return;
-    ui.active->dragging_slider = true;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    int pct = lv_slider_get_value(slider);
-    if (ui.active->current_pct == pct) return;
-    ui.active->current_pct = pct;
-    light_control_update_slider_fill(
-      slider, ui.slider_fill, ui.slider_handle, pct, lv_color_hex(ui.active->accent_color));
-    light_control_update_slider_handle(slider, ui.slider_handle, pct);
-  }, LV_EVENT_VALUE_CHANGED, nullptr);
-  lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (!ui.active) return;
-    ui.active->dragging_slider = false;
-    if (!ui.active->available) return;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    int pct = lv_slider_get_value(slider);
-    ui.active->current_pct = pct;
-    light_control_update_slider_fill(
-      slider, ui.slider_fill, ui.slider_handle, pct, lv_color_hex(ui.active->accent_color));
-    light_control_update_slider_handle(slider, ui.slider_handle, pct);
-    send_slider_action(ui.active->entity_id, pct);
-  }, LV_EVENT_RELEASED, nullptr);
-  lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_slider = false;
-  }, LV_EVENT_PRESS_LOST, nullptr);
-
-  ui.temp_slider = lv_slider_create(ui.panel);
-  light_control_style_slider(ui.temp_slider, ctx->accent_color);
-  lv_slider_set_value(ui.temp_slider, light_control_kelvin_to_pct(ctx, ctx->current_kelvin), LV_ANIM_OFF);
-  ui.temp_slider_fill = light_control_create_slider_fill(
-    ui.temp_slider, kelvin_to_fill_color(ctx->current_kelvin, ctx->kelvin_min, ctx->kelvin_max));
-  ui.temp_slider_handle = light_control_create_slider_handle(ui.temp_slider);
-  lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_temp_slider = true;
-  }, LV_EVENT_PRESSED, nullptr);
-  lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (!ui.active || ui.active->updating_temp_slider) return;
-    ui.active->dragging_temp_slider = true;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    int kelvin = light_control_pct_to_kelvin(ui.active, lv_slider_get_value(slider));
-    if (ui.active->current_kelvin == kelvin) return;
-    ui.active->current_kelvin = kelvin;
-    lv_color_t fill_color = kelvin_to_fill_color(
-      kelvin, ui.active->kelvin_min, ui.active->kelvin_max);
-    light_control_update_slider_fill(
-      slider, ui.temp_slider_fill, ui.temp_slider_handle,
-      light_control_kelvin_to_pct(ui.active, kelvin), fill_color);
-    light_control_update_slider_handle(
-      slider, ui.temp_slider_handle, light_control_kelvin_to_pct(ui.active, kelvin));
-  }, LV_EVENT_VALUE_CHANGED, nullptr);
-  lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (!ui.active) return;
-    ui.active->dragging_temp_slider = false;
-    if (!ui.active->available) return;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    int pct = lv_slider_get_value(slider);
-    int kelvin = light_control_pct_to_kelvin(ui.active, pct);
-    light_control_update_slider_fill(
-      slider, ui.temp_slider_fill, ui.temp_slider_handle, pct,
-      kelvin_to_fill_color(kelvin, ui.active->kelvin_min, ui.active->kelvin_max));
-    light_control_update_slider_handle(slider, ui.temp_slider_handle, lv_slider_get_value(slider));
-    send_light_temp_action(
-      ui.active->entity_id, light_control_kelvin_to_command_pct(ui.active, kelvin),
-      ui.active->kelvin_min, ui.active->kelvin_max);
-  }, LV_EVENT_RELEASED, nullptr);
-  lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
-    LightControlModalUi &ui = light_control_modal_ui();
-    if (!light_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_temp_slider = false;
-  }, LV_EVENT_PRESS_LOST, nullptr);
+  ui.slider.create(ui.panel, espcontrol::ModalLevelSlider::Fill::FROM_BOTTOM,
+                   light_control_display_pct(ctx), ctx->accent_color, light_control_slider_input);
+  ui.temp_slider.create(ui.panel, espcontrol::ModalLevelSlider::Fill::FROM_BOTTOM,
+                        light_control_kelvin_to_pct(ctx, ctx->current_kelvin),
+                        ctx->accent_color, light_control_slider_input);
 
   ui.color_grid = lv_obj_create(ui.panel);
   lv_obj_set_style_bg_opa(ui.color_grid, LV_OPA_TRANSP, LV_PART_MAIN);
@@ -1178,6 +970,7 @@ inline void light_control_rebuild_color_grid(LightControlCtx *ctx) {
       LightControlModalUi &ui = light_control_modal_ui();
       if (!click || !light_modal_action_allowed(ui.active) || !ui.active->available) return;
       if (click->kelvin_pct >= 0) {
+        ui.active->temperature_pending = false;
         int pct = slider_clamp_pct(click->kelvin_pct);
         ui.active->current_kelvin = light_control_pct_to_kelvin(ui.active, pct);
         light_control_set_temp_modal_value(ui.active, ui.active->current_kelvin);
@@ -1185,7 +978,7 @@ inline void light_control_rebuild_color_grid(LightControlCtx *ctx) {
       } else {
         send_light_rgb_action(ui.active->entity_id, click->color);
       }
-    }, LV_EVENT_CLICKED, const_cast<LightColorPreset *>(click));
+    }, LV_EVENT_PRESSED, const_cast<LightColorPreset *>(click));
   }
   light_control_layout_modal(ctx);
   if (!light_modal_widgets_ready(ui.overlay)) light_control_hide_modal();
@@ -1232,6 +1025,11 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
       [ctx](esphome::StringRef state) {
         if (!light_modal_context_current(ctx)) return;
         ctx->available = !ha_state_unavailable_ref(state);
+        if (!ctx->available) {
+          ctx->dragging_slider = ctx->dragging_temp_slider = false;
+          ctx->brightness_pending = ctx->temperature_pending = false;
+          light_control_set_temp_modal_value(ctx, ctx->current_kelvin);
+        }
         ctx->on = is_entity_on_ref(state);
         light_control_apply_card_visual(ctx);
         light_control_set_modal_value(ctx, light_control_display_pct(ctx));
@@ -1258,16 +1056,9 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
         if (s.empty()) return;
         int kelvin = atoi(s.c_str());
         if (kelvin <= 0) return;
+        ctx->has_reported_kelvin = true;
         ctx->current_kelvin = kelvin;
         light_control_set_temp_modal_value(ctx, kelvin);
-        LightControlModalUi &ui = light_control_modal_ui();
-        if (ui.active == ctx) {
-          int pct = light_control_kelvin_to_pct(ctx, kelvin);
-          light_control_update_slider_fill(
-            ui.temp_slider, ui.temp_slider_fill, ui.temp_slider_handle, pct,
-            kelvin_to_fill_color(kelvin, ctx->kelvin_min, ctx->kelvin_max));
-          light_control_update_slider_handle(ui.temp_slider, ui.temp_slider_handle, pct);
-        }
       })
   );
   ha_subscribe_attribute(
@@ -1672,8 +1463,6 @@ struct CoverControlCtx {
   bool available = true;
   bool dragging_position = false;
   bool dragging_tilt = false;
-  bool updating_position = false;
-  bool updating_tilt = false;
   bool supported_features_known = false;
   int supported_features = 0;
   bool supports_position = true;
@@ -1703,11 +1492,8 @@ struct CoverControlModalUi {
   lv_obj_t *preset_btns[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
   int selected_preset = -1;
   int pending_preset = -1;
-  lv_obj_t *position_slider = nullptr;
-  lv_obj_t *position_fill = nullptr;
-  lv_obj_t *position_handle = nullptr;
-  lv_obj_t *tilt_slider = nullptr;
-  lv_obj_t *tilt_handle = nullptr;
+  espcontrol::ModalLevelSlider position_slider;
+  espcontrol::ModalLevelSlider tilt_slider;
   CoverControlCtx *active = nullptr;
   CoverControlTab tab = CoverControlTab::POSITION;
 };
@@ -1928,18 +1714,14 @@ inline void cover_control_apply_tab_visibility() {
     if (show_controls && cover_control_command_available(ctx, "close")) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.down_btn, false);
     else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.down_btn, true);
   }
-  if (ui.position_slider) {
-    if (show_position) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.position_slider, false);
-    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.position_slider, true);
-  }
+  if (ui.position_slider.track)
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.position_slider.track, !show_position);
   if (ui.presets_box) {
     if (show_presets) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.presets_box, false);
     else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.presets_box, true);
   }
-  if (ui.tilt_slider) {
-    if (show_tilt) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.tilt_slider, false);
-    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.tilt_slider, true);
-  }
+  if (ui.tilt_slider.track)
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.tilt_slider.track, !show_tilt);
   cover_control_style_tab(ui.controls_tab, show_controls, ctx->accent_color);
   cover_control_style_tab(ui.position_tab, show_position, ctx->accent_color);
   cover_control_style_tab(ui.tilt_tab, show_tilt, ctx->accent_color);
@@ -1979,7 +1761,7 @@ inline lv_obj_t *cover_control_create_tab_button(lv_obj_t *parent, const char *i
     ui.tab = tab;
     cover_control_apply_tab_visibility();
     cover_control_layout_modal(ui.active);
-  }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(tab)));
+  }, LV_EVENT_PRESSED, reinterpret_cast<void *>(static_cast<uintptr_t>(tab)));
   return btn;
 }
 
@@ -2133,130 +1915,6 @@ inline lv_coord_t cover_control_home_grid_row_gap(const ControlModalLayout &layo
   return gap > 0 ? gap : 10;
 }
 
-inline lv_obj_t *cover_control_create_slider_handle(lv_obj_t *slider) {
-  if (!slider) return nullptr;
-  lv_obj_t *handle = lv_obj_create(slider);
-  if (!handle) return nullptr;
-  lv_obj_set_size(handle, 0, 0);
-  theme_set_primary_foreground_fill(handle);
-  lv_obj_set_style_bg_color(handle, lv_color_hex(current_theme().text_primary), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(handle, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(handle, 0, LV_PART_MAIN);
-  lv_obj_set_style_shadow_width(handle, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(handle, 0, LV_PART_MAIN);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(handle, false);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(handle, false);
-  return handle;
-}
-
-inline lv_coord_t cover_control_slider_handle_inset(lv_obj_t *slider) {
-  if (!slider) return 18;
-  lv_coord_t inset = lv_obj_get_style_radius(slider, LV_PART_MAIN) * 3 / 4;
-  if (inset < 16) inset = 16;
-  if (inset > 28) inset = 28;
-  return inset;
-}
-
-inline uint32_t cover_control_slider_fill_color(CoverControlCtx *ctx, int pct) {
-  return slider_clamp_pct(pct) == 0
-    ? theme_display_color(current_theme().surface_primary)
-    : (ctx ? ctx->accent_color : DEFAULT_ACCENT_COLOR);
-}
-
-inline void cover_control_update_slider_fill_color(lv_obj_t *slider,
-                                                   CoverControlCtx *ctx,
-                                                   int pct) {
-  if (!slider) return;
-  lv_obj_set_style_bg_color(
-    slider, lv_color_hex(cover_control_slider_fill_color(ctx, pct)), LV_PART_INDICATOR);
-}
-
-inline void cover_control_update_slider_handle(lv_obj_t *slider, lv_obj_t *handle, int pct) {
-  if (!slider || !handle) return;
-  lv_coord_t width = lv_obj_get_width(slider);
-  lv_coord_t height = lv_obj_get_height(slider);
-  if (width <= 0 || height <= 0) return;
-  lv_coord_t handle_w = width * 3 / 5;
-  if (handle_w < 20) handle_w = 20;
-  if (handle_w > width - 12) handle_w = width - 12;
-  if (handle_w < 8) handle_w = 8;
-  lv_coord_t handle_h = height / 70;
-  if (handle_h < 5) handle_h = 5;
-  if (handle_h > 8) handle_h = 8;
-  lv_coord_t inset = cover_control_slider_handle_inset(slider);
-  lv_coord_t travel = height - inset * 2 - handle_h;
-  if (travel < 0) travel = 0;
-  lv_coord_t y = inset + (lv_coord_t)((int32_t) travel * (100 - slider_clamp_pct(pct)) / 100);
-  if (y > height - handle_h) y = height - handle_h;
-  lv_obj_set_size(handle, handle_w, handle_h);
-  lv_obj_set_style_radius(handle, handle_h / 2, LV_PART_MAIN);
-  lv_obj_align(handle, LV_ALIGN_TOP_MID, 0, y);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(handle, false);
-  lv_obj_move_foreground(handle);
-}
-
-inline void cover_control_update_position_handle(lv_obj_t *slider, lv_obj_t *handle,
-                                                 lv_coord_t fill_h) {
-  if (!slider || !handle) return;
-  lv_coord_t width = lv_obj_get_width(slider);
-  lv_coord_t height = lv_obj_get_height(slider);
-  if (width <= 0 || height <= 0) return;
-  lv_coord_t handle_w = width * 3 / 5;
-  if (handle_w < 20) handle_w = 20;
-  if (handle_w > width - 12) handle_w = width - 12;
-  if (handle_w < 8) handle_w = 8;
-  lv_coord_t handle_h = height / 70;
-  if (handle_h < 5) handle_h = 5;
-  if (handle_h > 8) handle_h = 8;
-  lv_coord_t inset = cover_control_slider_handle_inset(slider);
-  lv_coord_t y = fill_h - inset - handle_h;
-  if (y < inset) y = inset;
-  if (y > height - inset - handle_h) y = height - inset - handle_h;
-  if (y > height - handle_h) y = height - handle_h;
-  lv_obj_set_size(handle, handle_w, handle_h);
-  lv_obj_set_style_radius(handle, handle_h / 2, LV_PART_MAIN);
-  lv_obj_align(handle, LV_ALIGN_TOP_MID, 0, y);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(handle, false);
-  lv_obj_move_foreground(handle);
-}
-
-inline void cover_control_layout_slider(lv_obj_t *slider, lv_coord_t width,
-                                        lv_coord_t height, lv_coord_t center_y) {
-  if (!slider) return;
-  lv_obj_set_size(slider, width, height);
-  lv_obj_align(slider, LV_ALIGN_CENTER, 0, center_y);
-  lv_coord_t slider_radius = width / 5;
-  if (slider_radius < 18) slider_radius = 18;
-  if (slider_radius > 34) slider_radius = 34;
-  lv_obj_set_style_radius(slider, slider_radius, LV_PART_MAIN);
-  lv_obj_set_style_clip_corner(slider, true, LV_PART_MAIN);
-  lv_obj_set_style_radius(slider, 0, LV_PART_INDICATOR);
-  lv_obj_set_style_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_height(slider, 0, LV_PART_KNOB);
-}
-
-inline void cover_control_update_position_fill(int position_pct) {
-  CoverControlModalUi &ui = cover_control_modal_ui();
-  if (!ui.position_slider || !ui.position_fill) return;
-  int fill_pct = 100 - slider_clamp_pct(position_pct);
-  lv_coord_t width = lv_obj_get_width(ui.position_slider);
-  lv_coord_t height = lv_obj_get_height(ui.position_slider);
-  if (width <= 0 || height <= 0) return;
-  theme_set_content_background(ui.position_fill, fill_pct > 0);
-  lv_obj_set_style_bg_color(
-    ui.position_fill, lv_color_hex(cover_control_slider_fill_color(ui.active, fill_pct)),
-    LV_PART_MAIN);
-  lv_coord_t fill_h = (lv_coord_t)((int32_t) height * fill_pct / 100);
-  lv_coord_t min_handle_cap = cover_control_slider_handle_inset(ui.position_slider) * 2 + 8;
-  if (fill_h < min_handle_cap) fill_h = min_handle_cap;
-  if (fill_h > height) fill_h = height;
-  lv_obj_set_size(ui.position_fill, width, fill_h);
-  lv_obj_set_style_radius(ui.position_fill, 0, LV_PART_MAIN);
-  lv_obj_align(ui.position_fill, LV_ALIGN_TOP_MID, 0, 0);
-  lv_obj_move_foreground(ui.position_fill);
-  cover_control_update_position_handle(ui.position_slider, ui.position_handle, fill_h);
-}
-
 inline void cover_control_layout_modal(CoverControlCtx *ctx) {
   CoverControlModalUi &ui = cover_control_modal_ui();
   if (!cover_modal_context_current(ctx) || !ui.panel) return;
@@ -2283,13 +1941,8 @@ inline void cover_control_layout_modal(CoverControlCtx *ctx) {
   lv_coord_t content_h = content.height;
   lv_coord_t content_center_y = content.center_y;
   lv_coord_t content_w = control_modal_home_card_width(ctx->btn, layout);
-  cover_control_layout_slider(ui.position_slider, content_w, content_h, content_center_y);
-  lv_obj_update_layout(ui.panel);
-  cover_control_update_position_fill(ctx->current_position);
-  cover_control_layout_slider(ui.tilt_slider, content_w, content_h, content_center_y);
-  lv_obj_update_layout(ui.panel);
-  cover_control_update_slider_fill_color(ui.tilt_slider, ctx, ctx->current_tilt);
-  cover_control_update_slider_handle(ui.tilt_slider, ui.tilt_handle, ctx->current_tilt);
+  ui.position_slider.layout(layout.profile, content_w, content_h, content_center_y);
+  ui.tilt_slider.layout(layout.profile, content_w, content_h, content_center_y);
 
   if (ui.controls_box) {
     lv_coord_t box_w = layout.panel_w - layout.inset * 3;
@@ -2402,14 +2055,6 @@ inline void delete_cover_control_context(CoverControlCtx *ctx) {
   delete ctx;
 }
 
-inline void cover_control_set_slider_value(lv_obj_t *slider, bool &updating,
-                                           bool dragging, int pct) {
-  if (!slider || dragging) return;
-  updating = true;
-  lv_slider_set_value(slider, slider_clamp_pct(pct), LV_ANIM_OFF);
-  updating = false;
-}
-
 // Recolour the preset tiles so the highlighted one tracks the cover. While the
 // cover is moving or a tapped preset is awaiting its first position update,
 // the selection is held; once it comes to rest the
@@ -2454,18 +2099,14 @@ inline void cover_control_set_position_value(CoverControlCtx *ctx, int pct) {
   CoverControlModalUi &ui = cover_control_modal_ui();
   if (!cover_modal_context_current(ctx) || ui.active != ctx) return;
   if (ctx->dragging_position) return;
-  cover_control_set_slider_value(
-    ui.position_slider, ctx->updating_position, ctx->dragging_position, pct);
-  cover_control_update_position_fill(pct);
+  ui.position_slider.set(pct);
   cover_control_refresh_preset_selection(ctx);
 }
 
 inline void cover_control_set_tilt_value(CoverControlCtx *ctx, int pct) {
   CoverControlModalUi &ui = cover_control_modal_ui();
   if (!cover_modal_context_current(ctx) || ui.active != ctx) return;
-  cover_control_set_slider_value(ui.tilt_slider, ctx->updating_tilt, ctx->dragging_tilt, pct);
-  cover_control_update_slider_fill_color(ui.tilt_slider, ctx, pct);
-  if (!ctx->dragging_tilt) cover_control_update_slider_handle(ui.tilt_slider, ui.tilt_handle, pct);
+  if (!ctx->dragging_tilt) ui.tilt_slider.set(pct);
 }
 
 inline void cover_control_apply_supported_features(CoverControlCtx *ctx,
@@ -2501,39 +2142,30 @@ inline void cover_control_apply_supported_features(CoverControlCtx *ctx,
   }
 }
 
-inline void cover_control_style_slider(lv_obj_t *slider, uint32_t accent_color) {
-  if (!slider) return;
-  lv_slider_set_range(slider, 0, 100);
-  lv_obj_set_style_bg_color(slider, lv_color_hex(theme_display_color(current_theme().surface_primary)), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(slider, lv_color_hex(accent_color), LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_KNOB);
-  lv_obj_set_style_border_width(slider, 0, LV_PART_MAIN);
-  lv_obj_set_style_border_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_shadow_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_outline_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_pad_all(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_width(slider, 0, LV_PART_KNOB);
-  lv_obj_set_style_height(slider, 0, LV_PART_KNOB);
-}
+inline void cover_control_slider_input(lv_event_t *event) {
+  const auto code = lv_event_get_code(event);
+  if (!espcontrol::ModalLevelSlider::input_event(code)) return;
 
-inline lv_obj_t *cover_control_create_position_fill(lv_obj_t *slider, uint32_t accent_color) {
-  if (!slider) return nullptr;
-  lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_INDICATOR);
-  lv_obj_t *fill = lv_obj_create(slider);
-  if (!fill) return nullptr;
-  lv_obj_set_size(fill, 0, 0);
-  theme_set_content_background(fill);
-  lv_obj_set_style_bg_color(fill, lv_color_hex(accent_color), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(fill, 0, LV_PART_MAIN);
-  lv_obj_set_style_shadow_width(fill, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(fill, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(fill, 0, LV_PART_MAIN);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(fill, false);
-  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(fill, false);
-  return fill;
+  auto &slider = *static_cast<espcontrol::ModalLevelSlider *>(lv_event_get_user_data(event));
+  auto *ctx = cover_control_modal_ui().active;
+  if (slider.track != lv_event_get_target(event) || !cover_modal_action_allowed(ctx)) return;
+  const bool tilt = &slider == &cover_control_modal_ui().tilt_slider;
+  bool &dragging = tilt ? ctx->dragging_tilt : ctx->dragging_position;
+  int &reported = tilt ? ctx->current_tilt : ctx->current_position;
+  if (code == LV_EVENT_PRESS_LOST || code == LV_EVENT_INDEV_RESET || !ctx->available ||
+      (tilt ? !ctx->supports_tilt : !cover_control_supports_position(ctx))) {
+    dragging = false;
+    slider.set(reported);
+    return;
+  }
+
+  if (!slider.update(event, dragging) || code != LV_EVENT_RELEASED) return;
+  reported = slider.percent();
+  if (!tilt) {
+    ctx->current_position_known = true;
+    cover_control_apply_card_visual(ctx);
+  }
+  send_slider_action(ctx->entity_id, reported, tilt);
 }
 
 inline bool cover_control_can_open_modal(CoverControlCtx *ctx) {
@@ -2592,7 +2224,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
           ui.active->entity_id, "open",
           cover_control_command_uses_tilt(ui.active, "open"));
       }
-    }, LV_EVENT_CLICKED, nullptr);
+    }, LV_EVENT_PRESSED, nullptr);
   }
   if (ui.stop_btn) {
     lv_obj_add_event_cb(ui.stop_btn, [](lv_event_t *e) {
@@ -2604,7 +2236,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
           ui.active->entity_id, "stop",
           cover_control_command_uses_tilt(ui.active, "stop"));
       }
-    }, LV_EVENT_CLICKED, nullptr);
+    }, LV_EVENT_PRESSED, nullptr);
   }
   if (ui.down_btn) {
     lv_obj_add_event_cb(ui.down_btn, [](lv_event_t *e) {
@@ -2616,7 +2248,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
           ui.active->entity_id, "close",
           cover_control_command_uses_tilt(ui.active, "close"));
       }
-    }, LV_EVENT_CLICKED, nullptr);
+    }, LV_EVENT_PRESSED, nullptr);
   }
 
   ui.presets_box = lv_obj_create(ui.panel);
@@ -2632,80 +2264,10 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
       ctx->option_menu_font, ctx->width_compensation_percent);
   }
 
-  ui.position_slider = lv_slider_create(ui.panel);
-  cover_control_style_slider(ui.position_slider, ctx->accent_color);
-  ui.position_fill = cover_control_create_position_fill(ui.position_slider, ctx->accent_color);
-  ui.position_handle = cover_control_create_slider_handle(ui.position_slider);
-  lv_slider_set_value(ui.position_slider, slider_clamp_pct(ctx->current_position), LV_ANIM_OFF);
-  lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_position = true;
-  }, LV_EVENT_PRESSED, nullptr);
-  lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (!ui.active || ui.active->updating_position) return;
-    ui.active->dragging_position = true;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    ui.active->current_position_known = true;
-    ui.active->current_position = lv_slider_get_value(slider);
-    cover_control_update_position_fill(ui.active->current_position);
-    cover_control_apply_card_visual(ui.active);
-  }, LV_EVENT_VALUE_CHANGED, nullptr);
-  lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (!ui.active) return;
-    ui.active->dragging_position = false;
-    if (!ui.active->available || !cover_control_supports_position(ui.active)) return;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    int pct = lv_slider_get_value(slider);
-    ui.active->current_position_known = true;
-    ui.active->current_position = pct;
-    send_slider_action(ui.active->entity_id, pct, false);
-  }, LV_EVENT_RELEASED, nullptr);
-  lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_position = false;
-  }, LV_EVENT_PRESS_LOST, nullptr);
-
-  ui.tilt_slider = lv_slider_create(ui.panel);
-  cover_control_style_slider(ui.tilt_slider, ctx->accent_color);
-  ui.tilt_handle = cover_control_create_slider_handle(ui.tilt_slider);
-  lv_slider_set_value(ui.tilt_slider, slider_clamp_pct(ctx->current_tilt), LV_ANIM_OFF);
-  lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_tilt = true;
-  }, LV_EVENT_PRESSED, nullptr);
-  lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (!ui.active || ui.active->updating_tilt) return;
-    ui.active->dragging_tilt = true;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    ui.active->current_tilt = lv_slider_get_value(slider);
-    cover_control_update_slider_fill_color(slider, ui.active, ui.active->current_tilt);
-    cover_control_update_slider_handle(slider, ui.tilt_handle, ui.active->current_tilt);
-  }, LV_EVENT_VALUE_CHANGED, nullptr);
-  lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (!ui.active) return;
-    ui.active->dragging_tilt = false;
-    if (!ui.active->available) return;
-    lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    int pct = lv_slider_get_value(slider);
-    ui.active->current_tilt = pct;
-    send_slider_action(ui.active->entity_id, pct, true);
-  }, LV_EVENT_RELEASED, nullptr);
-  lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
-    CoverControlModalUi &ui = cover_control_modal_ui();
-    if (!cover_modal_action_allowed(ui.active)) return;
-    if (ui.active) ui.active->dragging_tilt = false;
-  }, LV_EVENT_PRESS_LOST, nullptr);
+  ui.position_slider.create(ui.panel, espcontrol::ModalLevelSlider::Fill::FROM_TOP,
+                            ctx->current_position, ctx->accent_color, cover_control_slider_input);
+  ui.tilt_slider.create(ui.panel, espcontrol::ModalLevelSlider::Fill::FROM_BOTTOM,
+                        ctx->current_tilt, ctx->accent_color, cover_control_slider_input);
 
   cover_control_layout_modal(ctx);
   lv_obj_move_foreground(ui.overlay);
@@ -3873,7 +3435,7 @@ inline void media_volume_open_modal(MediaVolumeCtx *ctx) {
       media_volume_apply_percent(
         context, context->current_pct - espcontrol::media::volume_increment, true, true);
     }
-  }, LV_EVENT_CLICKED, nullptr);
+  }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(ui.plus_btn, [](lv_event_t *) {
     MediaVolumeModalUi &ui = media_volume_modal_ui();
     auto *context=ui.active;
@@ -3881,7 +3443,7 @@ inline void media_volume_open_modal(MediaVolumeCtx *ctx) {
       media_volume_apply_percent(
         context, context->current_pct + espcontrol::media::volume_increment, true, true);
     }
-  }, LV_EVENT_CLICKED, nullptr);
+  }, LV_EVENT_PRESSED, nullptr);
 
   media_volume_layout_modal(ctx);
   media_volume_set_modal_value(ctx, ctx->current_pct);
